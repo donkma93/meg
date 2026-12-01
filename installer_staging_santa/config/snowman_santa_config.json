@@ -1,0 +1,30 @@
+{
+  "auto_move_ev": true,
+  "ev_cmd_index": 0,
+  "auto_confirm_yes": true,
+  "retry_ms": 1200,
+  "enable_santa_dest": true,
+  "hold_santa_dest": true,
+  "auto_helper_in_santa": true,
+  "santa_dest_x": 205,
+  "santa_dest_y": 25,
+  "santa_tolerance": 2,
+  "per_account_dest": {},
+  "auto_reset_cycle": true,
+  "reset_level_mode": "auto_table",
+  "reset_level": 400,
+  "return_santa_level": 10,
+  "lorencia_x": 70,
+  "lorencia_y": 147,
+  "lorencia_tolerance": 3,
+  "auto_add_point": true,
+  "min_add_points": 5,
+  "stat_mode": "auto_class",
+  "stat_ratio": {
+    "str": 40,
+    "agi": 40,
+    "vit": 10,
+    "ene": 10,
+    "cmd": 0
+  }
+}
