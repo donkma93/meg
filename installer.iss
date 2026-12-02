@@ -8,7 +8,7 @@
 #define MyAppExeName "MEGAMU Auto Train Dashboard.exe"
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.6.7"
+  #define MyAppVersion "1.6.9"
 #endif
 
 #ifndef SourceDir

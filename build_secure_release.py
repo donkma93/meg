@@ -146,7 +146,7 @@ def audit_zero_offset_leaks() -> bool:
 
     py_targets = []
     for p in sorted(BASE_DIR.glob("meg_*.py")):
-        if any(s in p.name for s in ("backup", "legacy")):
+        if any(s in p.name for s in ("backup", "legacy", "santa")):
             continue
         py_targets.append(p)
     for name in ("license_client.py", "test_entity_radar.py", "updater.py", "telegram_notifier.py"):
@@ -310,6 +310,8 @@ def run_nuitka_build() -> bool:
         "--include-module=meg_quest_automation",
         "--include-module=meg_pk_reporter",
         "--include-module=meg_talisman_gatherer",
+        "--include-module=meg_inventory_sorter",
+        "--include-module=meg_zen_depositor",
         "--include-module=test_entity_radar",
         "--include-module=telegram_notifier",
         "--include-raw-dir=native_bin=native_bin",

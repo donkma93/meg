@@ -184,30 +184,20 @@ if __name__ == "__main__":
     title = f"MEGAMU Auto Train Dashboard {version} - MEGATEAM"
     body = f"""## Phiên bản chính thức MEGAMU Auto Train Dashboard {version} (MEGATEAM)
 
-### Điểm nổi bật & Nâng cấp quan trọng trong bản {version}:
-- **CHÍNH THỨC PHÁT HÀNH GIAO DIỆN NATIVE QT6 60FPS (PySide6 Edition):**
-  - **Tối ưu hóa hiển thị GPU Direct2D**: Tốc độ phản hồi cực nhanh, chuyển tab tức thì < 1ms, cuộn chuột và render bảng 50 slot siêu mượt 60fps, giảm tải triệt để tài nguyên máy.
-  - **Tích hợp hộp thoại UpdateDialogQt Native**: Cửa sổ cập nhật mới theo chuẩn Qt6 hiển thị so sánh phiên bản, thanh tiến trình tải xuống realtime và tự động khởi động lại an toàn.
+### Điểm nổi bật & Sửa lỗi quan trọng trong bản {version}:
+- **Khắc phục triệt để hệ thống Mirror (Double Goer) cho bản cập nhật Game mới:**
+  - Sửa chính xác stream cipher Direct Socket Fast-Path (`pkt_enc_ngjg`), hook phản hồi vào cổng (`mirror_enter_recv`), teleport sang Event Map (`mirror_teleport_event`) và bộ hook Zero-Confirm (`MHelperUI`), đảm bảo Cướp Cổng / Vào Cửa / Zero-Confirm hoạt động ổn định, không rớt gói hay lỗi popup.
+  - Đồng bộ toàn bộ Game Offsets cho bản cập nhật `GameAssembly.dll` mới nhất.
 
-- **Tự Động Ra Bãi Mirror (Auto Mirror Move & Spot Positioning):**
-  - Tự động di chuyển ra đúng tọa độ bãi quái trong Mirror sau khi vào sự kiện.
-  - Tối ưu hóa chu kỳ quét Zero-Confirm và nhận thưởng Gremory Case (phím K) Native Hook.
+- **Nâng cấp di chuyển & điều hướng bản đồ (Deep Dungeon & Gate Navigator):**
+  - Chuẩn hóa lệnh dịch chuyển `/move` cho các map nhiều từ (`Deep Dungeon 1..5`, `Swamp of Darkness`, `Kubera Mine`, `Atlans Abyss 1..3`) và cải thiện chuyển cổng tự động.
 
-- **Cải Tiến Hệ Thống Moss Merchant & Dọn Đồ (Moss Drop & Clean):**
-  - Hỗ trợ cơ chế tự động ném đồ rác và bán đồ rác tại NPC Silvia với opcode trực tiếp 0xF9 (XOR 0xCB), triệt để tránh đầy rương.
+- **Bổ sung tiện ích Gom Bùa, Sắp xếp Rương & Cất Zen:**
+  - Hỗ trợ **Gom Bùa** (`Talisman of Luck`, `Talisman of Chaos Assembly`), gom chồng và tự động cất kho.
+  - Tối ưu hóa quản lý hòm đồ, rà soát và dọn đồ rác Moss Merchant / Silvia.
 
-- **Khắc Phục Lỗi Tự Động Quay Lại Vị Trí (Death & Respawn Recovery):**
-  - Xử lý mượt mà việc nhân vật bị kill hoặc về làng tự động quay lại bãi theo thời gian thực.
-
-- **Tự Động Ghép Nhiều Party Độc Lập (Auto Multi-PT System):**
-  - **Cơ chế tự động chia nhóm 5 acc**: Hệ thống tự động phân chia toàn bộ dàn tài khoản theo quy tắc 5 acc/nhóm.
-  - **Chủ PT độc lập từng nhóm**: Cho phép tự do chỉ định Chủ PT riêng biệt cho từng nhóm, tự động hoán đổi vai trò và bảo lưu vĩnh viễn cấu hình.
-  - **Giám sát thời gian thực RAM IL2CPP**: Hiển thị bảng Roster trực quan trạng thái trong nhóm (`👑 Chủ PT`, `👥 TV PT`, `🟢 Đã vào PT`, `⚪ Chưa vào PT`).
-  - **Tự động mời và hồi phục (Heartbeat Heal)**: Tự động di chuyển sang map Chủ nhóm, bắt tay bằng Direct Engine Native Hook (Packet C1:40) và tự động mời lại khi nhân vật chết, chuyển map hoặc relogin.
-
-- **Hệ Thống License Client C++ Native Bridge:**
-  - Chuẩn hóa đường dẫn nạp DLL tuyệt đối, loại bỏ hoàn toàn lỗi thiếu file DLL trên các môi trường chạy khác nhau.
-  - Đồng bộ alias `get_hwid()` và trạng thái hiển thị bản quyền Pro (Vĩnh viễn) trên giao diện.
+- **Giao diện Native Qt6 60FPS (PySide6 Edition) & Auto Updater:**
+  - Chuyển tab tức thì, hiển thị realtime 50 slot siêu mượt và tự động cập nhật trực tiếp từ GitHub Releases.
 """
 
     release = create_or_get_release(token, version, title, body)
