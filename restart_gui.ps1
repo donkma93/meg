@@ -62,7 +62,7 @@ Add-Type @"
 "@
 
 Write-Host "Searching and stopping existing MEGAMU GUI processes..."
-$procs = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*meg_gui.py*" }
+$procs = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*meg_gui_qt.py*" }
 foreach ($p in $procs) {
     Write-Host "Killing old GUI PID: $($p.ProcessId)"
     Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
@@ -72,7 +72,7 @@ Start-Sleep -Milliseconds 800
 $py = (Get-Command python).Source
 $dir = $PSScriptRoot
 if (-not $dir) { $dir = "c:\Users\donpv\Desktop\meg" }
-$script = Join-Path $dir "meg_gui.py"
+$script = Join-Path $dir "meg_gui_qt.py"
 $cmd = "`"$py`" -u `"$script`""
 
 $newPid = [DesktopProcessLauncher]::Start($cmd, $dir, "WinSta0\Default")

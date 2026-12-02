@@ -22,10 +22,10 @@ if not exist "%PY_EXE%" (
     set "PY_EXE=python"
 )
 
-echo Dang khoi dong bang Python: "%PY_EXE%" -u meg_gui.py ...
+echo Dang khoi dong bang Python: "%PY_EXE%" -u meg_gui_qt.py ...
 echo.
 
-"%PY_EXE%" -u meg_gui.py
+"%PY_EXE%" -u meg_gui_qt.py
 
 echo.
 echo ==============================================================================

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import MagicMock
 
 import meg_direct_engine as mde
-import meg_gui
+import meg_dashboard_core as meg_gui
 
 
 def _make_dummy_engine():

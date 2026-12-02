@@ -31,7 +31,7 @@ try:
             if 'python' in name and p.info['pid'] != cur_pid:
                 try:
                     cmd = " ".join(p.cmdline())
-                    if 'meg_gui.py' in cmd:
+                    if 'meg_gui_qt.py' in cmd:
                         log(f"KILLED_OLD_PID:{p.info['pid']}")
                         p.kill()
                         killed_count += 1
@@ -82,7 +82,7 @@ si.lpTitle = "MEGAMU Auto Train - Debug Console"
 pi = PROCESS_INFORMATION()
 
 py_exe = sys.executable
-cmd = f'"{py_exe}" -u "c:\\Users\\donpv\\Desktop\\meg\\meg_gui.py"'
+cmd = f'"{py_exe}" -u "c:\\Users\\donpv\\Desktop\\meg\\meg_gui_qt.py"'
 CREATE_NEW_CONSOLE = 0x00000010
 
 log(f"SPAWNING: {cmd}")

@@ -31,14 +31,15 @@ def _urlopen_with_retry(req, retries=5, delay=2):
             time.sleep(delay)
 
 def get_current_app_version() -> str:
-    gui_file = BASE_DIR / "meg_gui.py"
-    if gui_file.exists():
-        content = gui_file.read_text(encoding="utf-8")
-        m = re.search(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']', content)
-        if m:
-            v = m.group(1).strip()
-            return v if v.startswith("v") else f"v{v}"
-    return "v1.6.0"
+    for fname in ("meg_gui_qt.py", "meg_dashboard_core.py"):
+        gui_file = BASE_DIR / fname
+        if gui_file.exists():
+            content = gui_file.read_text(encoding="utf-8")
+            m = re.search(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']', content)
+            if m:
+                v = m.group(1).strip()
+                return v if v.startswith("v") else f"v{v}"
+    return "v1.7.0"
 
 def get_github_token() -> str:
     p = subprocess.Popen(
@@ -182,9 +183,12 @@ if __name__ == "__main__":
     print("[*] Da ket noi GitHub Access Token thanh cong.")
 
     title = f"MEGAMU Auto Train Dashboard {version} - MEGATEAM"
-    body = f"""## Phiên bản chính thức MEGAMU Auto Train Dashboard {version} (MEGATEAM)
+    body = f"""## Phiên bản chính thức MEGAMU Auto Train Dashboard {version} (MEGATEAM - Pure Qt6 Edition)
 
-### Điểm nổi bật & Sửa lỗi quan trọng trong bản {version}:
+### Điểm nổi bật & Nâng cấp quan trọng trong bản {version}:
+- **Thuần Native Qt6 (`meg_gui_qt`) — Loại bỏ hoàn toàn `meg_gui` (Tkinter/CustomTkinter) cũ:**
+  - Tách gọn lõi xử lý headless sang `meg_dashboard_core.py`, loại bỏ hoàn toàn `meg_gui.py` và các thư viện Tkinter/CustomTkinter khỏi bộ cài đặt — file cài đặt gọn nhẹ hơn, khởi động nhanh hơn và tối ưu 100% cho giao diện Qt6 60FPS.
+
 - **Khắc phục triệt để hệ thống Mirror (Double Goer) cho bản cập nhật Game mới:**
   - Sửa chính xác stream cipher Direct Socket Fast-Path (`pkt_enc_ngjg`), hook phản hồi vào cổng (`mirror_enter_recv`), teleport sang Event Map (`mirror_teleport_event`) và bộ hook Zero-Confirm (`MHelperUI`), đảm bảo Cướp Cổng / Vào Cửa / Zero-Confirm hoạt động ổn định, không rớt gói hay lỗi popup.
   - Đồng bộ toàn bộ Game Offsets cho bản cập nhật `GameAssembly.dll` mới nhất.
@@ -195,9 +199,6 @@ if __name__ == "__main__":
 - **Bổ sung tiện ích Gom Bùa, Sắp xếp Rương & Cất Zen:**
   - Hỗ trợ **Gom Bùa** (`Talisman of Luck`, `Talisman of Chaos Assembly`), gom chồng và tự động cất kho.
   - Tối ưu hóa quản lý hòm đồ, rà soát và dọn đồ rác Moss Merchant / Silvia.
-
-- **Giao diện Native Qt6 60FPS (PySide6 Edition) & Auto Updater:**
-  - Chuyển tab tức thì, hiển thị realtime 50 slot siêu mượt và tự động cập nhật trực tiếp từ GitHub Releases.
 """
 
     release = create_or_get_release(token, version, title, body)

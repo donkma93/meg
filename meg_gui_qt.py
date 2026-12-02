@@ -164,10 +164,9 @@ try:
         UpdateDialogQt,
     )
 
-    from meg_gui import (
+    from meg_dashboard_core import (
         BASE_DIR,
         APP_NAME,
-        APP_VERSION,
         LOGO_FILE,
         ICON_FILE,
         SlotController,
@@ -176,9 +175,10 @@ try:
         MAX_SLOTS,
         character_name_from_window_title,
         server_from_window_title,
-        DashboardApp,
+        DashboardHeadlessMixin,
         MEGAMUWindowManager,
     )
+    APP_VERSION = "v1.7.0"
 except BaseException as _imp_err:
     _report_fatal_startup_error(_imp_err)
     raise
@@ -2615,10 +2615,10 @@ _HEADLESS_METHODS = (
 
 _bound = 0
 for _m_name in _HEADLESS_METHODS:
-    if not hasattr(DashboardAppQt, _m_name) and hasattr(DashboardApp, _m_name):
-        setattr(DashboardAppQt, _m_name, getattr(DashboardApp, _m_name))
+    if not hasattr(DashboardAppQt, _m_name) and hasattr(DashboardHeadlessMixin, _m_name):
+        setattr(DashboardAppQt, _m_name, getattr(DashboardHeadlessMixin, _m_name))
         _bound += 1
-print(f"[meg_gui_qt] Bound {_bound} headless scheduler/event methods from DashboardApp.")
+print(f"[meg_gui_qt] Bound {_bound} headless scheduler/event methods from DashboardHeadlessMixin.")
 
 
 def _enable_win11_dark_titlebar(win: QMainWindow):

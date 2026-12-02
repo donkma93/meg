@@ -26,18 +26,13 @@ if (BASE_DIR / "meg_license_bridge.dll").exists():
     binaries.append(('meg_license_bridge.dll', '.'))
 
 hiddenimports = [
-    'PIL',
-    'PIL.Image',
-    'PIL.ImageTk',
-    'customtkinter',
-    'darkdetect',
     'psutil',
     'frida',
     'win32gui',
     'win32process',
     'win32con',
     'win32api',
-    'meg_gui',
+    'meg_dashboard_core',
     'meg_direct_engine',
     'meg_auto_worker',
     'license_client',
@@ -55,19 +50,15 @@ hiddenimports = [
     'meg_inventory_sorter',
     'meg_zen_depositor',
     '_embedded_bridge',
+    'ui.state',
+    'ui.engine_sync',
     'PySide6',
     'PySide6.QtCore',
     'PySide6.QtGui',
     'PySide6.QtWidgets',
 ]
 
-# Thu thập toàn bộ customtkinter, ui, ui_qt, và services
-tmp_ret = collect_all('customtkinter')
-datas += tmp_ret[0]
-binaries += tmp_ret[1]
-hiddenimports += tmp_ret[2]
-
-hiddenimports += collect_submodules('ui')
+# Thu thập các module Qt6 thuần túy và services (loại bỏ hoàn toàn customtkinter / tkinter)
 hiddenimports += collect_submodules('ui_qt')
 hiddenimports += collect_submodules('services')
 
@@ -80,7 +71,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['tkinter', '_tkinter', 'customtkinter', 'darkdetect', 'ui.views'],
     noarchive=False,
     optimize=0,
 )

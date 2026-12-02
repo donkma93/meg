@@ -295,7 +295,7 @@ def run_nuitka_build() -> bool:
         "--include-package=ui_qt",
         "--include-package-data=ui_qt",
         "--include-package=services",
-        "--include-module=meg_gui",
+        "--include-module=meg_dashboard_core",
         "--include-module=meg_direct_engine",
         "--include-module=meg_auto_worker",
         "--include-module=license_client",

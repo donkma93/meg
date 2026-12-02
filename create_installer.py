@@ -52,14 +52,15 @@ def find_iscc() -> Path:
     return None
 
 def get_app_version() -> str:
-    """Lấy số phiên bản từ meg_gui.py."""
-    gui_file = BASE_DIR / "meg_gui.py"
-    if gui_file.exists():
-        content = gui_file.read_text(encoding="utf-8", errors="ignore")
-        m = re.search(r'APP_VERSION\s*=\s*["\']v?([^"\']+)["\']', content)
-        if m:
-            return m.group(1).strip()
-    return "1.5.5"
+    """Lấy số phiên bản từ meg_gui_qt.py."""
+    for fname in ("meg_gui_qt.py", "meg_dashboard_core.py"):
+        gui_file = BASE_DIR / fname
+        if gui_file.exists():
+            content = gui_file.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r'APP_VERSION\s*=\s*["\']v?([^"\']+)["\']', content)
+            if m:
+                return m.group(1).strip()
+    return "1.7.0"
 
 def prepare_staging_dir(build_dir: Path, staging_dir: Path):
     """Chuẩn bị thư mục staging sạch sẽ, loại bỏ dữ liệu cá nhân."""

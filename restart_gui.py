@@ -5,7 +5,7 @@ import ctypes
 from ctypes import wintypes
 import psutil
 
-print("[RESTART] Searching for running meg_gui.py processes...")
+print("[RESTART] Searching for running meg_gui_qt.py processes...")
 killed_count = 0
 my_pid = os.getpid()
 
@@ -19,8 +19,8 @@ for proc in psutil.process_iter(['pid', 'name']):
             continue
         try:
             cmdline = " ".join(proc.cmdline() or [])
-            if "meg_gui.py" in cmdline:
-                print(f"[RESTART] Found meg_gui.py at PID {pid}. Terminating...")
+            if "meg_gui_qt.py" in cmdline:
+                print(f"[RESTART] Found meg_gui_qt.py at PID {pid}. Terminating...")
                 proc.kill()
                 killed_count += 1
         except (psutil.AccessDenied, psutil.NoSuchProcess):
@@ -69,7 +69,7 @@ pi = PROCESS_INFORMATION()
 
 py_exe = sys.executable
 work_dir = r"c:\Users\donpv\Desktop\meg"
-gui_script = os.path.join(work_dir, "meg_gui.py")
+gui_script = os.path.join(work_dir, "meg_gui_qt.py")
 cmd = f'"{py_exe}" -u "{gui_script}"'
 CREATE_NEW_CONSOLE = 0x00000010
 

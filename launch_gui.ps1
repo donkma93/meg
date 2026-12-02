@@ -64,7 +64,7 @@ Add-Type @"
 
 $py = (Get-Command python).Source
 $dir = $PSScriptRoot
-$script = Join-Path $dir "meg_gui.py"
+$script = Join-Path $dir "meg_gui_qt.py"
 $cmd = "`"$py`" -u `"$script`""
 
 $procId = [DesktopProcessLauncher]::Start($cmd, $dir, "WinSta0\Default")
