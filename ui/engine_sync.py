@@ -25,7 +25,7 @@ except ImportError:
     MAP_CATALOG = {}
 
 try:
-    from meg_gui import (
+    from meg_dashboard_core import (
         character_name_from_window_title as _gui_char_from_title,
         server_from_window_title as _gui_srv_from_title,
         CLASS_ID_TO_CODE as _GUI_CLASS_ID_TO_CODE,

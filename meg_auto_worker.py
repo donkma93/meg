@@ -1452,13 +1452,22 @@ class AutoTrainWorker:
                     if pts >= min_pts and (now - self.last_add_point_time) >= 5.0:
                         self.last_add_point_time = now
                         class_id = int(info.get("classId", -1))
-                        class_code, ratio = self._get_stat_ratio_for_player(class_id)
+                        class_code, raw_ratio = self._get_stat_ratio_for_player(class_id)
+                        ratio = {
+                            k: max(0.0, float((raw_ratio or {}).get(k, 0.0) or 0.0))
+                            for k in ("str", "agi", "vit", "ene", "cmd")
+                        }
+                        ratio_sum = sum(ratio.values())
+                        if ratio_sum <= 0.0:
+                            ratio = {"str": 0.4, "agi": 0.4, "vit": 0.1, "ene": 0.1, "cmd": 0.0}
+                            ratio_sum = 1.0
+                        ratio = {k: v / ratio_sum for k, v in ratio.items()}
 
-                        raw_str = pts * float(ratio.get("str", 0.0))
-                        raw_agi = pts * float(ratio.get("agi", 0.0))
-                        raw_vit = pts * float(ratio.get("vit", 0.0))
-                        raw_ene = pts * float(ratio.get("ene", 0.0))
-                        raw_cmd = pts * float(ratio.get("cmd", 0.0))
+                        raw_str = pts * ratio["str"]
+                        raw_agi = pts * ratio["agi"]
+                        raw_vit = pts * ratio["vit"]
+                        raw_ene = pts * ratio["ene"]
+                        raw_cmd = pts * ratio["cmd"]
 
                         p_str = int(raw_str)
                         p_agi = int(raw_agi)

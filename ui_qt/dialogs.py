@@ -458,7 +458,7 @@ class PointConfigDialogQt(QDialog):
         self.cfg_mgr = cfg_mgr
         self.on_trigger_all = on_trigger_all
         self.setWindowTitle("⭐ Cài Đặt Tự Động Cộng Point")
-        self.setFixedSize(480, 340)
+        self.setFixedSize(480, 390)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -477,11 +477,18 @@ class PointConfigDialogQt(QDialog):
         self.cb_auto = QCheckBox("Bật tự động cộng Point cho Slot này")
         root.addWidget(self.cb_auto)
 
+        self.combo_mode = QComboBox()
+        self.combo_mode.addItem("Theo Class (Tự động từ bảng Class)", "auto_class")
+        self.combo_mode.addItem("Tùy chỉnh tỷ lệ (%) riêng cho Slot", "custom")
+        self.combo_mode.currentIndexChanged.connect(self._on_mode_changed)
+        root.addWidget(self.combo_mode)
+
         form = QFormLayout()
         self.spins: Dict[str, QSpinBox] = {}
-        for key, label in (("str", "Sức mạnh (STR):"), ("agi", "Nhanh nhẹn (AGI):"), ("vit", "Thể lực (VIT):"), ("ene", "Năng lượng (ENE):"), ("cmd", "Mệnh lệnh (CMD):")):
+        for key, label in (("str", "Sức mạnh (STR %):"), ("agi", "Nhanh nhẹn (AGI %):"), ("vit", "Thể lực (VIT %):"), ("ene", "Năng lượng (ENE %):"), ("cmd", "Mệnh lệnh (CMD %):")):
             sp = QSpinBox()
-            sp.setRange(0, 65000)
+            sp.setRange(0, 100)
+            sp.setSuffix(" %")
             self.spins[key] = sp
             form.addRow(label, sp)
         root.addLayout(form)
@@ -516,26 +523,73 @@ class PointConfigDialogQt(QDialog):
                 return c
         return self.controllers[0] if self.controllers else None
 
+    def _on_mode_changed(self):
+        is_custom = (self.combo_mode.currentData() == "custom")
+        for sp in self.spins.values():
+            sp.setEnabled(is_custom)
+
     def _load_slot(self):
         c = self._current_ctrl()
         if not c:
             return
         self.cb_auto.setChecked(bool(getattr(c, "auto_add_point", False)))
-        ratios = getattr(c, "stat_ratios", None) or {}
+        mode = str(getattr(c, "stat_mode", "auto_class") or "auto_class")
+        idx = self.combo_mode.findData(mode)
+        self.combo_mode.setCurrentIndex(idx if idx >= 0 else 0)
+
+        ratios = getattr(c, "stat_ratio", None) or getattr(c, "stat_ratios", None) or {}
+        if mode != "custom" and hasattr(self.cfg_mgr, "load_class_stat_profiles"):
+            c_code = str(getattr(c, "class_code", "") or "").upper()
+            profiles = self.cfg_mgr.load_class_stat_profiles() or {}
+            if c_code in profiles and isinstance(profiles[c_code].get("stat_ratio"), dict):
+                ratios = profiles[c_code]["stat_ratio"]
+
+        vals = {k: max(0.0, float(ratios.get(k, 0.0) or 0.0)) for k in self.spins}
+        total = sum(vals.values())
         for k, sp in self.spins.items():
-            sp.setValue(int(ratios.get(k, 0) or 0))
+            if total > 0.0 and total <= 1.05:
+                sp.setValue(int(round(vals[k] * 100.0)))
+            elif total > 0.0:
+                sp.setValue(int(round(vals[k] * 100.0 / total)))
+            else:
+                sp.setValue(0)
+        self._on_mode_changed()
 
     def _save_slot(self):
         c = self._current_ctrl()
         if not c:
             return
         c.auto_add_point = self.cb_auto.isChecked()
-        c.stat_ratios = {k: int(sp.value()) for k, sp in self.spins.items()}
+        mode = str(self.combo_mode.currentData() or "auto_class")
+        c.stat_mode = mode
+        raw_weights = {k: int(sp.value()) for k, sp in self.spins.items()}
+        total = sum(raw_weights.values())
+        if total > 0:
+            norm_ratio = {k: round(v / float(total), 4) for k, v in raw_weights.items()}
+        else:
+            norm_ratio = getattr(c, "stat_ratio", {"str": 0.4, "agi": 0.4, "vit": 0.1, "ene": 0.1, "cmd": 0.0})
+        c.stat_ratio = dict(norm_ratio)
+        c.stat_ratios = dict(raw_weights)
         try:
             if hasattr(self.cfg_mgr, "save_slot_point_config"):
-                self.cfg_mgr.save_slot_point_config(c.slot_idx, c.auto_add_point, c.stat_ratios)
+                self.cfg_mgr.save_slot_point_config(
+                    c.slot_idx,
+                    c.auto_add_point,
+                    stat_ratio=c.stat_ratio,
+                    stat_mode=c.stat_mode,
+                    custom_class=getattr(c, "custom_class", ""),
+                )
         except Exception:
             pass
+        if getattr(c, "worker", None) and hasattr(c.worker, "update_config"):
+            try:
+                c.worker.update_config({
+                    "auto_add_point": c.auto_add_point,
+                    "stat_mode": c.stat_mode,
+                    "stat_ratio": c.stat_ratio,
+                })
+            except Exception:
+                pass
 
 
 class PartyConfigDialogQt(QDialog):
@@ -587,26 +641,51 @@ class PartyConfigDialogQt(QDialog):
         root.addWidget(preview)
 
         btns = QHBoxLayout()
+        b_sync = QPushButton("⚡ Ghép PT Ngay")
+        b_sync.setProperty("tone", "success")
+        b_sync.setFixedHeight(32)
+        b_sync.clicked.connect(self._sync_now)
+
         b_save = QPushButton("💾 Lưu cấu hình")
         b_save.setProperty("tone", "primary")
         b_save.setFixedHeight(32)
         b_save.clicked.connect(self._save)
+
         b_cls = QPushButton("Đóng")
         b_cls.setProperty("tone", "ghost")
         b_cls.setFixedHeight(32)
         b_cls.clicked.connect(self.reject)
+        btns.addWidget(b_sync)
         btns.addStretch(1)
         btns.addWidget(b_save)
         btns.addWidget(b_cls)
         root.addLayout(btns)
 
+    def _apply_config(self):
+        self.party_mgr.update_config(
+            enabled=self.cb_enabled.isChecked(),
+            auto_re_pass=self.cb_repass.isChecked(),
+            party_pass=self.ed_pass.text().strip() or "1234",
+            sync_interval_sec=float(self.spin_interval.value()),
+        )
+
+    def _sync_now(self):
+        self._apply_config()
+        if self.on_saved:
+            self.on_saved()
+        parent = self.parent()
+        def _done(ok: bool, msg: str):
+            if parent and hasattr(parent, "log_message"):
+                try:
+                    parent.log_message(msg, "SUCCESS" if ok else "WARNING")
+                except Exception:
+                    pass
+        if hasattr(self.party_mgr, "force_sync_party_async"):
+            self.party_mgr.force_sync_party_async(self.controllers, on_complete=_done)
+        self.accept()
+
     def _save(self):
-        cfg = dict(self.party_mgr.config)
-        cfg["enabled"] = self.cb_enabled.isChecked()
-        cfg["auto_re_pass"] = self.cb_repass.isChecked()
-        cfg["party_pass"] = self.ed_pass.text().strip() or "1234"
-        cfg["sync_interval_sec"] = float(self.spin_interval.value())
-        self.party_mgr.save_config(cfg)
+        self._apply_config()
         if self.on_saved:
             self.on_saved()
         self.accept()

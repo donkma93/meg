@@ -482,15 +482,10 @@ class PartyManager:
                 continue
 
             leader_pid = leader_ctrl.assigned_pid
-            leader_engine = getattr(leader_ctrl, "engine", None)
-            if not leader_engine or not getattr(leader_engine, "is_ready", False):
-                leader_engine = MegDirectEngine.get_engine(leader_pid)
+            leader_engine = self._get_ready_engine(leader_pid, leader_ctrl)
 
-            leader_name = (
-                getattr(leader_ctrl, "char_name", "")
-                or ProcessMemoryReader.read_character_name(leader_pid)
-                or f"Slot_{leader_slot}"
-            )
+            leader_name = self._resolve_char_name(leader_ctrl, leader_pid, f"Slot_{leader_slot}")
+            leader_party = ProcessMemoryReader.read_party_info(leader_pid)
 
             leader_live = ProcessMemoryReader.read_live_state(leader_pid)
             leader_map_id = leader_live[0] if leader_live else None
@@ -522,15 +517,9 @@ class PartyManager:
                     continue
 
                 m_pid = m_ctrl.assigned_pid
-                m_engine = getattr(m_ctrl, "engine", None)
-                if not m_engine or not getattr(m_engine, "is_ready", False):
-                    m_engine = MegDirectEngine.get_engine(m_pid)
+                m_engine = self._get_ready_engine(m_pid, m_ctrl)
 
-                m_name = (
-                    getattr(m_ctrl, "char_name", "")
-                    or ProcessMemoryReader.read_character_name(m_pid)
-                    or f"Slot_{m_slot}"
-                )
+                m_name = self._resolve_char_name(m_ctrl, m_pid, f"Slot_{m_slot}")
 
                 # Bật /re auto và Auto Confirm Party cho member
                 if m_engine:
@@ -631,6 +620,38 @@ class PartyManager:
         final_msg = f"{status_header}\n" + "\n".join(summary_lines)
         return ok, final_msg
 
+    @staticmethod
+    def _resolve_char_name(ctrl: Any, pid: int, fallback: str = "") -> str:
+        raw = str(getattr(ctrl, "char_name", "") or "").strip()
+        if raw and raw != "---":
+            return raw
+        try:
+            from meg_navigator import ProcessMemoryReader
+            ram_name = str(ProcessMemoryReader.read_character_name(pid) or "").strip()
+            if ram_name and ram_name != "---":
+                return ram_name
+        except Exception:
+            pass
+        return fallback
+
+    @staticmethod
+    def _get_ready_engine(pid: int, ctrl: Any = None) -> Any:
+        try:
+            from meg_direct_engine import MegDirectEngine
+        except Exception:
+            MegDirectEngine = None
+        eng = getattr(ctrl, "engine", None) if ctrl is not None else None
+        if (not eng or not getattr(eng, "is_ready", False)) and MegDirectEngine is not None:
+            try:
+                eng = MegDirectEngine.get_engine(pid)
+                if eng and not getattr(eng, "is_ready", False) and hasattr(eng, "attach"):
+                    eng.attach()
+                if ctrl is not None and eng and getattr(eng, "is_ready", False):
+                    ctrl.engine = eng
+            except Exception:
+                pass
+        return eng
+
     def disable_all_party_async(
         self,
         controllers: list,
@@ -643,7 +664,7 @@ class PartyManager:
                 pid = getattr(ctrl, "assigned_pid", None)
                 if not pid:
                     continue
-                engine = getattr(ctrl, "engine", None)
+                engine = self._get_ready_engine(pid, ctrl)
                 if engine and hasattr(engine, "set_party_auto_mode"):
                     engine.set_party_auto_mode(enable=False)
                     count += 1
@@ -718,10 +739,6 @@ class PartyManager:
                 continue
 
             leader_pid = leader_ctrl.assigned_pid
-            leader_engine = getattr(leader_ctrl, "engine", None)
-            if not leader_engine or not getattr(leader_engine, "is_ready", False):
-                leader_engine = MegDirectEngine.get_engine(leader_pid)
-
             leader_party = ProcessMemoryReader.read_party_info(leader_pid)
             leader_member_count = leader_party.get("member_count", 0)
             leader_in_pt = leader_party.get("in_party", False)
@@ -736,11 +753,7 @@ class PartyManager:
             if leader_in_pt and leader_member_count >= total_expected and total_expected > 1:
                 continue
 
-            leader_name = (
-                getattr(leader_ctrl, "char_name", "")
-                or ProcessMemoryReader.read_character_name(leader_pid)
-                or ""
-            )
+            leader_name = self._resolve_char_name(leader_ctrl, leader_pid, "")
 
             leader_live = ProcessMemoryReader.read_live_state(leader_pid)
             leader_map_id = leader_live[0] if leader_live else None
@@ -756,11 +769,7 @@ class PartyManager:
                     continue
 
                 m_pid = getattr(m_ctrl, "assigned_pid", None)
-                m_name = (
-                    getattr(m_ctrl, "char_name", "")
-                    or ProcessMemoryReader.read_character_name(m_pid)
-                    or ""
-                )
+                m_name = self._resolve_char_name(m_ctrl, m_pid, "")
 
                 # Nếu thành viên này ĐÃ CÓ trong danh sách thành viên của Leader -> đã trong PT, bỏ qua!
                 if m_name and m_name.lower() in leader_members_names:
@@ -777,7 +786,8 @@ class PartyManager:
             if not missing_members:
                 continue
 
-            # 1. Đảm bảo Leader vẫn bật /re auto và Auto Confirm Party
+            # 1. Đảm bảo Leader vẫn bật /re auto và Auto Confirm Party (tự attach engine nếu chưa ready)
+            leader_engine = self._get_ready_engine(leader_pid, leader_ctrl)
             if leader_engine:
                 if hasattr(leader_engine, "set_auto_confirm_party"):
                     leader_engine.set_auto_confirm_party(True)
@@ -790,15 +800,8 @@ class PartyManager:
                 if not m_pid:
                     continue
 
-                m_engine = getattr(m_ctrl, "engine", None)
-                if not m_engine or not getattr(m_engine, "is_ready", False):
-                    m_engine = MegDirectEngine.get_engine(m_pid)
-
-                m_name = (
-                    getattr(m_ctrl, "char_name", "")
-                    or ProcessMemoryReader.read_character_name(m_pid)
-                    or ""
-                )
+                m_engine = self._get_ready_engine(m_pid, m_ctrl)
+                m_name = self._resolve_char_name(m_ctrl, m_pid, "")
 
                 # Bật /re auto và Auto Confirm Party cho member
                 if m_engine:
@@ -820,7 +823,7 @@ class PartyManager:
 
                 # Cooldown 12s mỗi thành viên tránh spam lời mời liên tục làm lag
                 now_inv = time.time()
-                m_key = m_name.lower() if m_name else str(m_slot)
+                m_key = m_name.lower() if m_name else str(getattr(m_ctrl, "slot_idx", 0))
                 if now_inv - self._last_invite_times.get(m_key, 0.0) < 12.0:
                     continue
                 self._last_invite_times[m_key] = now_inv

@@ -3153,9 +3153,14 @@ try {
 } catch (eGUI) {}
 
 var cfInstance = null;
-var pendingCommand = null;
+var pendingCommandQueue = [];
 var chatHook = null;
 var guiHook = null;
+
+function _dequeuePendingCommand() {
+    if (pendingCommandQueue.length === 0) return null;
+    return pendingCommandQueue.shift();
+}
 
 function getChatFrameInstance() {
     if (cfInstance !== null && !cfInstance.isNull()) return cfInstance;
@@ -3183,7 +3188,7 @@ function dispatchChatMessage(cmdText) {
         if (str.isNull()) return false;
 
         var isSlashCmd = (cmdText.length > 0 && cmdText.charAt(0) === '/');
-        var isServerCmd = (/^\/(m|warp|move|post|pack|unpack|reset|addstr|addagi|addvit|addene|addcmd)\b/i).test(cmdText);
+        var isServerCmd = (/^\/(m|warp|move|post|pack|unpack|reset|addstr|addagi|addvit|addene|addcmd|f|a|v|e|c|re|repass)\b/i).test(cmdText);
 
         // 1. Đối với lệnh hệ thống client thuần túy (không phải lệnh server như /m, /post, /pack, /reset...),
         // CommandManager.Process trả về 0 nếu đã xử lý xong nội bộ.
@@ -3384,9 +3389,8 @@ try {
                 if (shuttingDown) return;
                 try {
                     cfInstance = args[0];
-                    if (pendingCommand !== null) {
-                        var cmd = pendingCommand;
-                        pendingCommand = null;
+                    var cmd = _dequeuePendingCommand();
+                    if (cmd !== null) {
                         dispatchChatMessage(cmd);
                     }
                     if (pendingHelperAction !== null) {
@@ -4747,9 +4751,8 @@ try {
                             } catch (eMerchCloseUI) {}
                         }
                     }
-                    if (pendingCommand !== null) {
-                        var cmd = pendingCommand;
-                        pendingCommand = null;
+                    var cmd = _dequeuePendingCommand();
+                    if (cmd !== null) {
                         dispatchChatMessage(cmd);
                     }
                     if (pendingHelperAction !== null) {
@@ -5024,10 +5027,9 @@ try {
 
 
 
-                if (pendingCommand !== null) {
-                    var cmd = pendingCommand;
-                    pendingCommand = null;
-                    try { dispatchChatMessage(cmd); } catch (eCGU) {}
+                var cmdGU = _dequeuePendingCommand();
+                if (cmdGU !== null) {
+                    try { dispatchChatMessage(cmdGU); } catch (eCGU) {}
                 }
 
                 if (pendingPartyInviteKey !== -1) {
@@ -6990,7 +6992,27 @@ try {
                     } catch (eConfirmR) {}
                 }
                 if (_origHelperUIShowConfirm !== null) {
-                    return _origHelperUIShowConfirm(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+                    var origDlgRes = _origHelperUIShowConfirm(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+                    try {
+                        if (!shuttingDown && autoGateConfirmEnabled && origDlgRes && !origDlgRes.isNull()) {
+                            var gTitleR = readIl2CppStrSafe(a2);
+                            var gMsgR = readIl2CppStrSafe(a3);
+                            if (isGateTeleportDialog(gTitleR, gMsgR)) {
+                                var nowGMsR = Date.now();
+                                if (nowGMsR - lastAutoGateConfirmMs >= 200) {
+                                    lastAutoGateConfirmMs = nowGMsR;
+                                    pendingGateDialogConfirm = {
+                                        dlg: origDlgRes,
+                                        readyAtMs: nowGMsR + 300,
+                                        title: gTitleR,
+                                        message: gMsgR,
+                                        source: "show_confirm_hook"
+                                    };
+                                }
+                            }
+                        }
+                    } catch (eGateR) {}
+                    return origDlgRes;
                 }
                 return ptr(0);
             }, 'pointer', ['pointer', 'pointer', 'pointer', 'pointer', 'bool', 'pointer', 'float', 'pointer', 'pointer', 'pointer']);
@@ -7119,7 +7141,9 @@ try {
 var mhelperShowDialogIdHook = null;
 try {
     var offPartyDlgId = off('__MHELPER_SHOW_DIALOG_ID__');
-    if (!offPartyDlgId.isNull()) {
+    var offHscCheck = off('__HELPER_UI_SHOW_CONFIRM__');
+    var _sameAsReplacedConfirm = (!offPartyDlgId.isNull() && !offHscCheck.isNull() && offPartyDlgId.equals(offHscCheck) && _origHelperUIShowConfirm !== null);
+    if (!offPartyDlgId.isNull() && !_sameAsReplacedConfirm) {
         mhelperShowDialogIdHook = Interceptor.attach(baseAddr.add(offPartyDlgId), {
             onEnter: function(args) {
                 this.isParty = false;
@@ -7353,9 +7377,12 @@ rpc.exports = {
         try {
             cmd = String(cmd || '').trim();
             if (!cmd) return false;
-            // Đưa vào hàng đợi để thực thi 100% trên Unity Main Thread trong vòng lặp Update
-            // Tránh crash ntdll 0xc0000005 khi gọi IL2CPP từ external RPC thread
-            pendingCommand = cmd;
+            // Đưa vào hàng đợi FIFO để thực thi 100% trên Unity Main Thread trong vòng lặp Update
+            // Tránh ghi đè mất lệnh khi gửi liên tiếp (/f, /a, /v, /e, /c) lúc FPS nền thấp
+            if (pendingCommandQueue.length >= 32) {
+                pendingCommandQueue.shift();
+            }
+            pendingCommandQueue.push(cmd);
             return true;
         } catch (e) {
             return false;

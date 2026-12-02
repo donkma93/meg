@@ -1235,6 +1235,21 @@ class DashboardAppQt(QMainWindow):
         ctrl = self.controllers[slot_idx - 1]
         new_st = not bool(getattr(ctrl, "auto_add_point", False))
         ctrl.auto_add_point = new_st
+        try:
+            ConfigPersistenceManager.save_slot_point_config(
+                slot_idx,
+                new_st,
+                stat_ratio=getattr(ctrl, "stat_ratio", None),
+                stat_mode=getattr(ctrl, "stat_mode", "auto_class"),
+                custom_class=getattr(ctrl, "custom_class", ""),
+            )
+        except Exception:
+            pass
+        if getattr(ctrl, "worker", None) and hasattr(ctrl.worker, "update_config"):
+            try:
+                ctrl.worker.update_config({"auto_add_point": new_st})
+            except Exception:
+                pass
         self.state_mgr.update_slot_telemetry(slot_idx, auto_add_point=new_st)
         self.train_view.set_slot_point_state(slot_idx, new_st)
         self.log_message(f"[Slot {slot_idx:02d}] Tự động cộng Point: {'BẬT' if new_st else 'TẮT'}.", "INFO")
@@ -1413,17 +1428,42 @@ class DashboardAppQt(QMainWindow):
         )
         dlg.exec()
 
+    def _ensure_ctrl_engine(self, ctrl):
+        """Đảm bảo Slot đã gán PID có Direct Engine được attach sẵn sàng."""
+        pid = getattr(ctrl, "assigned_pid", None)
+        if not pid or not psutil.pid_exists(pid):
+            return None
+        eng = getattr(ctrl, "engine", None)
+        if (not eng or not getattr(eng, "is_ready", False)) and MegDirectEngine is not None:
+            try:
+                eng = MegDirectEngine.get_engine(pid)
+                if eng and not getattr(eng, "is_ready", False):
+                    eng.attach()
+                if eng and getattr(eng, "is_ready", False):
+                    ctrl.engine = eng
+            except Exception:
+                return None
+        return eng if (eng and getattr(eng, "is_ready", False)) else None
+
     def trigger_add_points_all(self):
         def _w():
             cnt = 0
+            distributed = 0
             for c in self.controllers:
                 if c.assigned_pid and psutil.pid_exists(c.assigned_pid) and hasattr(c, "auto_distribute_points"):
                     try:
-                        c.auto_distribute_points()
+                        res = c.auto_distribute_points()
                         cnt += 1
-                    except Exception:
-                        pass
-            self.log_message(f"⭐ Đã kích hoạt cộng Point cho {cnt} slot.", "SUCCESS" if cnt else "WARNING")
+                        if isinstance(res, dict) and res.get("distributed"):
+                            distributed += 1
+                    except Exception as e:
+                        self.log_message(f"[Slot {c.slot_idx:02d}] ⚠️ Lỗi cộng Point: {e}", "WARNING")
+            if cnt == 0:
+                self.log_message("⚠️ Không có Slot nào đang kết nối để cộng Point.", "WARNING")
+            elif distributed > 0:
+                self.log_message(f"⭐ Đã cộng Point thành công cho {distributed}/{cnt} slot kết nối.", "SUCCESS")
+            else:
+                self.log_message(f"⭐ Đã kiểm tra {cnt} slot (không có điểm Point dư cần cộng).", "INFO")
         threading.Thread(target=_w, daemon=True).start()
 
     def open_point_global_config_dialog(self):
@@ -1465,16 +1505,20 @@ class DashboardAppQt(QMainWindow):
     def run_manual_pk_report_all(self, cfg: Optional[Dict[str, Any]] = None):
         """Chạy thử quy trình về thành tìm Lính Canh Report cho các slot đang kết nối."""
         use_cfg = dict(cfg or self.pk_report_config_mgr.load())
-        targets = [c for c in self.controllers if getattr(c, "engine", None) and getattr(c.engine, "is_ready", False)]
+        targets = [c for c in self.controllers if c.assigned_pid and psutil.pid_exists(c.assigned_pid)]
         if not targets:
-            self.log_message("⚠️ Chưa có Slot nào đang kết nối Direct Engine để chạy Report.", "WARN")
+            self.log_message("⚠️ Chưa có Slot nào đang kết nối game để chạy Report.", "WARN")
             return
         self.log_message(f"🚨 Khởi chạy tìm Lính Canh Report thủ công cho {len(targets)} slot đang kết nối...", "INFO")
 
         def _run_slot(ctrl):
             slot_tag = f"[Slot {ctrl.slot_idx}]"
+            eng = self._ensure_ctrl_engine(ctrl)
+            if not eng:
+                self.log_message(f"{slot_tag} ⚠️ Không thể kết nối Direct Engine để chạy Report.", "WARN")
+                return
             execute_pk_report(
-                ctrl.engine,
+                eng,
                 cfg=use_cfg,
                 killer_name="",
                 force=True,
@@ -1493,12 +1537,16 @@ class DashboardAppQt(QMainWindow):
             self.log_message("🧿 Đã lưu cấu hình Gom Bùa Luck & Chaos Assembly.", "SUCCESS")
 
         def _on_scan() -> str:
-            targets = [c for c in self.controllers if getattr(c, "engine", None) and getattr(c.engine, "is_ready", False)]
+            targets = [c for c in self.controllers if c.assigned_pid and psutil.pid_exists(c.assigned_pid)]
             if not targets:
-                return "⚠️ Chưa có Slot nào đang kết nối Direct Engine để quét RAM."
+                return "⚠️ Chưa có Slot nào đang kết nối game để quét RAM."
             lines = []
             for c in targets:
-                snap = c.engine.scan_talismans_info()
+                eng = self._ensure_ctrl_engine(c)
+                if not eng:
+                    lines.append(f"Slot {c.slot_idx}: ⚠️ Chưa thể attach Direct Engine.")
+                    continue
+                snap = eng.scan_talismans_info()
                 lines.append(f"Slot {c.slot_idx}: {format_talisman_scan_summary(snap)}")
             return "\n".join(lines)
 
@@ -1517,16 +1565,20 @@ class DashboardAppQt(QMainWindow):
     def run_talisman_gather_all(self, cfg: Optional[Dict[str, Any]] = None):
         """Chạy gom Bùa Luck & Chaos Assembly (Hướng A + Hướng B) cho các slot đang kết nối."""
         use_cfg = dict(cfg or self.talisman_gather_mgr.load())
-        targets = [c for c in self.controllers if getattr(c, "engine", None) and getattr(c.engine, "is_ready", False)]
+        targets = [c for c in self.controllers if c.assigned_pid and psutil.pid_exists(c.assigned_pid)]
         if not targets:
-            self.log_message("⚠️ Chưa có Slot nào đang kết nối Direct Engine để Gom Bùa.", "WARN")
+            self.log_message("⚠️ Chưa có Slot nào đang kết nối game để Gom Bùa.", "WARN")
             return
         self.log_message(f"🧿 Bắt đầu Gom Bùa Luck & Chaos Assembly cho {len(targets)} slot đang kết nối...", "INFO")
 
         def _run_slot(ctrl):
             tag = f"[Slot {ctrl.slot_idx}]"
+            eng = self._ensure_ctrl_engine(ctrl)
+            if not eng:
+                self.log_message(f"{tag} ⚠️ Không thể kết nối Direct Engine để Gom Bùa.", "WARN")
+                return
             execute_talisman_gather(
-                ctrl.engine,
+                eng,
                 cfg=use_cfg,
                 log_cb=lambda m, lv="INFO": self.log_message(f"{tag} {m}", lv),
             )

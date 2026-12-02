@@ -1671,6 +1671,42 @@ class ConfigPersistenceManager:
                 pass
 
     @classmethod
+    def save_slot_point_config(
+        cls,
+        slot_idx: int,
+        auto_add_point: bool,
+        stat_ratio: Optional[Dict[str, float]] = None,
+        stat_mode: Optional[str] = None,
+        custom_class: Optional[str] = None,
+    ):
+        """Lưu cấu hình Cộng Point riêng cho 1 Slot mà không ghi đè các cấu hình Devil/Reset khác."""
+        with cls._lock:
+            existing = cls.load_event_configs().get(int(slot_idx), {})
+            norm_ratio = existing.get("stat_ratio", {"str": 0.4, "agi": 0.4, "vit": 0.1, "ene": 0.1, "cmd": 0.0})
+            if isinstance(stat_ratio, dict):
+                cleaned = {
+                    k: max(0.0, float(stat_ratio.get(k, 0.0) or 0.0))
+                    for k in ("str", "agi", "vit", "ene", "cmd")
+                }
+                total = sum(cleaned.values())
+                if total > 0.0:
+                    norm_ratio = {k: round(v / total, 4) for k, v in cleaned.items()}
+            cls.save_event_config(
+                slot_idx=int(slot_idx),
+                auto_devil=bool(existing.get("auto_devil", False)),
+                devil_min_resets=int(existing.get("devil_min_resets", 0)),
+                devil_max_resets=int(existing.get("devil_max_resets", 9999)),
+                devil_ticket_type=str(existing.get("devil_ticket_type", "auto")),
+                auto_reset=bool(existing.get("auto_reset", False)),
+                auto_add_point=bool(auto_add_point),
+                reset_level=int(existing.get("reset_level", 400)),
+                stat_mode=str(stat_mode if stat_mode is not None else existing.get("stat_mode", "auto_class")),
+                custom_class=str(custom_class if custom_class is not None else existing.get("custom_class", "")),
+                stat_ratio=norm_ratio,
+                respawn_delay=float(existing.get("respawn_delay", 15.0)),
+            )
+
+    @classmethod
     def load_window_arrangement_config(cls) -> Dict[str, Any]:
         """Đọc cấu hình sắp xếp lưới màn hình từ ui_settings.json."""
         with cls._lock:
@@ -4182,6 +4218,8 @@ class SlotController:
                 return {"ok": False, "error": "no_engine"}
             if not eng.is_ready:
                 eng.attach()
+            if eng.is_ready:
+                self.engine = eng
 
             res = eng.auto_stack_jewels()
             if not res.get("ok", False):
@@ -4212,6 +4250,95 @@ class SlotController:
             return res
         finally:
             self._stacking_running = False
+
+    def auto_distribute_points(self) -> Dict[str, Any]:
+        """Thực hiện cộng toàn bộ điểm Point dư hiện có cho Slot này ngay lập tức."""
+        if not self.assigned_pid or not psutil.pid_exists(self.assigned_pid):
+            return {"ok": False, "error": "not_connected", "points": 0}
+        eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if MegDirectEngine else None)
+        if not eng:
+            return {"ok": False, "error": "no_engine", "points": 0}
+        if not eng.is_ready:
+            eng.attach()
+        if not eng.is_ready:
+            self.app.log_message(
+                f"[Slot {self.slot_idx:02d} - {self.char_name}] ⚠️ Direct Engine chưa sẵn sàng để cộng Point.",
+                "WARNING",
+            )
+            return {"ok": False, "error": "engine_not_ready", "points": 0}
+        self.engine = eng
+
+        info = eng.get_player_info(max_age=0.0) or {}
+        pts = int(info.get("points", 0) or 0)
+        if pts <= 0:
+            self.app.log_message(
+                f"[Slot {self.slot_idx:02d} - {self.char_name}] ⭐ Hiện tại không có điểm Point dư (0 pts).",
+                "INFO",
+            )
+            return {"ok": True, "points": 0, "distributed": False}
+
+        class_id = int(info.get("classId", self.class_id if self.class_id is not None else -1))
+        class_code = CLASS_ID_TO_CODE.get(class_id, self.class_code or "DK")
+        stat_mode = str(getattr(self, "stat_mode", "auto_class") or "auto_class")
+        raw_ratio = None
+        if stat_mode == "custom" and isinstance(getattr(self, "stat_ratio", None), dict):
+            raw_ratio = self.stat_ratio
+            class_code = getattr(self, "custom_class", "") or class_code
+        else:
+            profiles = ConfigPersistenceManager.load_class_stat_profiles()
+            if profiles and class_code in profiles and isinstance(profiles[class_code].get("stat_ratio"), dict):
+                raw_ratio = profiles[class_code]["stat_ratio"]
+
+        ratio = {
+            k: max(0.0, float((raw_ratio or {}).get(k, 0.0) or 0.0))
+            for k in ("str", "agi", "vit", "ene", "cmd")
+        }
+        ratio_sum = sum(ratio.values())
+        if ratio_sum <= 0.0:
+            ratio = {"str": 0.4, "agi": 0.4, "vit": 0.1, "ene": 0.1, "cmd": 0.0}
+            ratio_sum = 1.0
+        ratio = {k: v / ratio_sum for k, v in ratio.items()}
+
+        p_str = int(pts * ratio["str"])
+        p_agi = int(pts * ratio["agi"])
+        p_vit = int(pts * ratio["vit"])
+        p_ene = int(pts * ratio["ene"])
+        p_cmd = int(pts * ratio["cmd"])
+
+        rem = pts - (p_str + p_agi + p_vit + p_ene + p_cmd)
+        if rem > 0:
+            top_stat = max(ratio.items(), key=lambda x: x[1])[0]
+            if top_stat == "str": p_str += rem
+            elif top_stat == "agi": p_agi += rem
+            elif top_stat == "vit": p_vit += rem
+            elif top_stat == "ene": p_ene += rem
+            elif top_stat == "cmd": p_cmd += rem
+
+        ok = bool(eng.add_stats(p_str, p_agi, p_vit, p_ene, p_cmd))
+        stat_parts = []
+        if p_str > 0: stat_parts.append(f"Str +{p_str}")
+        if p_agi > 0: stat_parts.append(f"Agi +{p_agi}")
+        if p_vit > 0: stat_parts.append(f"Vit +{p_vit}")
+        if p_ene > 0: stat_parts.append(f"Ene +{p_ene}")
+        if p_cmd > 0: stat_parts.append(f"Cmd +{p_cmd}")
+        stat_desc = ", ".join(stat_parts) if stat_parts else "0"
+        if ok:
+            self.app.log_message(
+                f"[Slot {self.slot_idx:02d} - {self.char_name}] ⭐ Đã cộng +{pts} Point [{class_code}]: {stat_desc}",
+                "SUCCESS",
+            )
+        else:
+            self.app.log_message(
+                f"[Slot {self.slot_idx:02d} - {self.char_name}] ⚠️ Gửi lệnh cộng +{pts} Point thất bại.",
+                "WARNING",
+            )
+        return {
+            "ok": ok,
+            "points": pts,
+            "distributed": ok,
+            "class_code": class_code,
+            "stats": {"str": p_str, "agi": p_agi, "vit": p_vit, "ene": p_ene, "cmd": p_cmd},
+        }
 
     def check_mirror_ticket(self) -> Dict[str, Any]:
         """Kiểm tra xem slot này có vé Mirror of Dimensions (item 7279) trong hòm đồ không."""

@@ -52,7 +52,7 @@
   "item_storage_drop": "0x243C8C0",
   "merchant_sell_item": "0x2A18410",
   "slot_quick_action": "0x25D8DB0",
-  "item_storage_move": "0x2447310",
+  "item_storage_move": "0x2449C10",
   "window_show": "0x2980B00",
   "window_hide": "0x297C800",
   "window_set_state": "0x2973D80",
