@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "trigger_zen": 2000000000,
+  "keep_zen": 1000000,
+  "max_vault_zen": 999999999,
+  "start_vault": 0,
+  "end_vault": -1,
+  "town": "noria",
+  "full_cooldown_minutes": 30,
+  "check_interval_seconds": 10
+}

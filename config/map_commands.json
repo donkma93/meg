@@ -468,7 +468,8 @@
       "command": "Kubera Mine",
       "aliases": [
         "kubera mine"
-      ]
+      ],
+      "map_id": 123
     },
     {
       "name": "Loren Market",
@@ -507,8 +508,10 @@
       "name": "Nixies",
       "command": "nixies",
       "aliases": [
-        "nixies"
-      ]
+        "nixies",
+        "nixies lake"
+      ],
+      "map_id": 113
     },
     {
       "name": "Swamp of Darkness",

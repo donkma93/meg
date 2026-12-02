@@ -226,30 +226,34 @@ def _apply_navigator_offsets_dict(data: dict) -> bool:
     return loaded
 
 def _load_navigator_offsets():
-    """Nạp RVA từ RAM của meg_license_bridge.dll (Strict Online trên bản phát hành; dev local mới đọc JSON)."""
-    # 1. Ưu tiên tuyệt đối: RAM Vault từ C++ Native Security Bridge
-    try:
-        from license_client import get_secure_game_offsets, is_packaged_app
-        sec = get_secure_game_offsets()
-        if sec and _apply_navigator_offsets_dict(sec):
-            return
-        if is_packaged_app():
-            return
-    except Exception:
-        pass
-
-    # 2. Bản đóng gói (.exe frozen / Nuitka): TUYỆT ĐỐI KHÔNG đọc file megamu_offsets.json từ đĩa!
+    """Nạp RVA từ RAM của meg_license_bridge.dll (Strict Online trên bản phát hành; dev local ưu tiên JSON cục bộ)."""
     main_mod = sys.modules.get("__main__")
-    if (
+    is_frozen = bool(
         getattr(sys, "frozen", False)
         or "__compiled__" in globals()
         or (main_mod is not None and getattr(main_mod, "__compiled__", None) is not None)
         or os.environ.get("NUITKA_ONEFILE_PARENT")
         or os.environ.get("NUITKA_ONEFILE_DIRECTORY")
-    ):
+    )
+
+    # 1. Ưu tiên tuyệt đối: RAM Vault từ C++ Native Security Bridge
+    try:
+        from license_client import get_secure_game_offsets, is_packaged_app
+        if is_packaged_app():
+            is_frozen = True
+        sec = get_secure_game_offsets()
+        if sec and _apply_navigator_offsets_dict(sec) and is_frozen:
+            return
+        if is_frozen:
+            return
+    except Exception:
+        pass
+
+    # 2. Bản đóng gói (.exe frozen / Nuitka): TUYỆT ĐỐI KHÔNG đọc file megamu_offsets.json từ đĩa!
+    if is_frozen:
         return
 
-    # 3. Môi trường Dev nội bộ (.py chưa đóng gói)
+    # 3. Môi trường Dev nội bộ (.py chưa đóng gói): nạp đè từ config/megamu_offsets.json cục bộ
     base_dir = os.path.dirname(os.path.abspath(__file__))
     candidates = [
         os.path.join(base_dir, "config", "megamu_offsets.json"),

@@ -175,7 +175,7 @@ class MapResolver:
                         for alias_k, cmd_v in cp["ALIASES"].items():
                             norm_k = self._norm(str(alias_k).strip())
                             cmd_clean = str(cmd_v).strip().lower()
-                            if norm_k:
+                            if norm_k and norm_k not in self.aliases:
                                 if cmd_clean.startswith("/"):
                                     self.aliases[norm_k] = cmd_clean
                                 else:
@@ -233,16 +233,22 @@ class MapResolver:
             else:
                 cmd = f"/m {s}"
 
-        # MEGAMU chỉ hỗ trợ chuẩn lệnh /m (hoàn toàn không hỗ trợ /warp hay /move)
+        # Chuẩn hóa tiền tố lệnh chuyển map trên MEGAMU:
+        # - Map 1 từ (Lorencia, Atlans2, ev...): luôn dùng '/m <map>'
+        # - Map nhiều từ theo MTeleportWindow (Deep Dungeon 1..5, Swamp of Darkness, Kubera Mine, Atlans Abyss 1..3):
+        #   dùng '/move <Map Name>' làm lệnh chính, và '/m <Map Name>' khi alternate=True.
         if cmd.startswith("/warp "):
-            cmd = "/m " + cmd[6:]
+            arg = cmd[6:].strip()
         elif cmd.startswith("/move "):
-            cmd = "/m " + cmd[6:]
-
-        if alternate:
-            # Luôn giữ chuẩn /m theo yêu cầu tuyệt đối của user, không bao giờ chuyển sang /move hay /warp
+            arg = cmd[6:].strip()
+        elif cmd.startswith("/m "):
+            arg = cmd[3:].strip()
+        else:
             return cmd
-        return cmd
+
+        if " " in arg:
+            return f"/m {arg}" if alternate else f"/move {arg}"
+        return f"/m {arg}"
 
     def expected_map_id(self, value: str) -> Optional[int]:
         norm = self._norm(value)
@@ -590,13 +596,26 @@ class AutoTrainWorker:
             best_idx, best_stage, _ = candidates[0]
             return best_idx, best_stage
 
-        # Nếu level lớn hơn tất cả các chặng đã cấu hình, chọn chặng cuối
-        if level > int(self.stages[-1].get("max_level", 400)):
-            return len(self.stages) - 1, self.stages[-1]
-        if level < int(self.stages[0].get("min_level", 1)):
-            return 0, self.stages[0]
+        # Fallback an toàn kể cả khi danh sách chặng chưa sắp xếp theo min_level (vd Config 1: 1033-1110 trước 1-1031)
+        ordered = sorted(
+            [
+                (idx, int(stage.get("min_level", 1)), int(stage.get("max_level", 400)), stage)
+                for idx, stage in enumerate(self.stages)
+            ],
+            key=lambda x: (x[1], x[2], x[0]),
+        )
+        if level < ordered[0][1]:
+            return ordered[0][0], ordered[0][3]
+        if level > ordered[-1][2]:
+            return ordered[-1][0], ordered[-1][3]
 
-        return None, None
+        # Nếu level rơi vào khoảng trống (gap) giữa 2 chặng (vd Lv 1032 giữa 1-1031 và 1033-1110),
+        # chọn chặng gần nhất có max_level <= level để đảm bảo đủ cấp độ vào map!
+        lower = [item for item in ordered if item[2] <= level]
+        if lower:
+            chosen = lower[-1]
+            return chosen[0], chosen[3]
+        return ordered[0][0], ordered[0][3]
 
     def _reset_route_tracking(self, stage: Dict[str, Any]):
         map_name = stage.get("map_name") or stage.get("map", "")
@@ -730,6 +749,17 @@ class AutoTrainWorker:
                     self._gate_auto_confirm_armed = True
             except Exception:
                 pass
+
+    def _disarm_auto_gate_confirm(self):
+        """Tắt Auto-Confirm Gate khi đi map thường để cổng quay về (return portal) không tự kéo nhân vật ra khỏi map."""
+        if not self._gate_auto_confirm_armed or not self.core:
+            return
+        if hasattr(self.core, "set_auto_gate_confirm"):
+            try:
+                self.core.set_auto_gate_confirm(False)
+            except Exception:
+                pass
+        self._gate_auto_confirm_armed = False
 
     def _ensure_gate_catalog(self):
         if GateCatalog is None:
@@ -930,6 +960,7 @@ class AutoTrainWorker:
         gate_info = self._resolve_stage_gate_info(map_name)
         if gate_info is not None:
             return self._handle_gate_map_routing(stage, gate_info, current_map_id, current_coords=current_coords)
+        self._disarm_auto_gate_confirm()
 
         if self.expected_map_id is None:
             return False
@@ -1056,6 +1087,7 @@ class AutoTrainWorker:
             if gate_info is not None:
                 self.expected_map_id = gate_info["dest_map_id"]
                 return self._handle_gate_map_routing(stage, gate_info, current_map_id, current_coords=current_coords)
+        self._disarm_auto_gate_confirm()
 
         # Kiểm tra xem nhân vật đã ở tại map hay chưa
         already_at_map = False
@@ -1222,7 +1254,9 @@ class AutoTrainWorker:
                     time.sleep(self.poll_interval)
                     continue
 
-                if (current_map_id in (65, 66, 67, 68)) or (82 <= current_map_id <= 90):
+                # Lưu ý: Trên MEGAMU, Map 65 là Ev. Square [M][G], Map 66 là Ice Temple [G], Map 67 là Vila!
+                # Chỉ Map 82..90 (và cờ inDoubleGoer từ DoubleGoer.IsEventMap) mới thực sự là Double Goer / Mirror.
+                if (82 <= current_map_id <= 90) or bool(info.get("inDoubleGoer", False)):
                     time.sleep(self.poll_interval)
                     continue
 
@@ -1453,8 +1487,8 @@ class AutoTrainWorker:
                             self._log(f"⭐ Auto Cộng Point [{class_code}]: +{pts} pts ({stat_desc})", "SUCCESS")
                             self.core.add_stats(p_str, p_agi, p_vit, p_ene, p_cmd)
 
-                # 2.1. Xử lý trạng thái đang trong Map Devil Square (Map 9, 32, 87, 120, 209)
-                is_in_ds = (current_map_id in (9, 32, 87, 120, 209)) or (hasattr(self.core, 'is_devil_event_map') and self.core.is_devil_event_map())
+                # 2.1. Xử lý trạng thái đang trong Map Devil Square (Map 9, 32, 87, 209; Map 120 là Deep Dungeon 5!)
+                is_in_ds = (current_map_id in (9, 32, 87, 209)) or (hasattr(self.core, 'is_devil_event_map') and self.core.is_devil_event_map())
                 if is_in_ds:
                     if not self.in_devil_square:
                         self.in_devil_square = True

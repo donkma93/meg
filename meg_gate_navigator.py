@@ -136,6 +136,16 @@ MAP_ID_NAMES: Dict[int, str] = {
     110: "Nars",
     112: "Ferea",
     113: "Nixies Lake",
+    116: "Deep Dungeon 1",
+    117: "Deep Dungeon 2",
+    118: "Deep Dungeon 3",
+    119: "Deep Dungeon 4",
+    120: "Deep Dungeon 5",
+    122: "Swamp of Darkness",
+    123: "Kubera Mine",
+    128: "Abyss of Atlans 1",
+    129: "Abyss of Atlans 2",
+    130: "Abyss of Atlans 3",
 }
 
 DEFAULT_CACHE_PATH = os.path.join(
@@ -450,7 +460,24 @@ class GateCatalog:
 
         if mv is not None:
             move_gate = self.get_gate(mv.gate_id)
-            portal = self.find_overlapping_portal(move_gate) if move_gate else None
+            mv_name_l = str(mv.name or "").strip().lower()
+            mv_name_norm = normalize_map_name(mv.name)
+            mv_cmd_norm = normalize_map_name(mv.command)
+            # Chỉ các map [Gate] staging thật sự (Alkmar, Ubaid, Debenter, Uruk, Nars, Nixies...)
+            # mới có move_gate đặt chồng lên cổng Portal dẫn VÀO map đích.
+            # Tuyệt đối không nhận nhầm cổng RETURN (vd Deep Dungeon 1 -> Lorencia #543,
+            # Kubera, Dungeon, Atlans, Icarus, Kanturu, Raklion, Crywolf) làm cổng đi vào!
+            is_staging_gate_move = (
+                ("[gate]" in mv_name_l)
+                or (mv_name_norm in KNOWN_FALLBACK_GATES)
+                or (mv_cmd_norm in KNOWN_FALLBACK_GATES)
+                or (norm in KNOWN_FALLBACK_GATES)
+            )
+            portal = (
+                self.find_overlapping_portal(move_gate)
+                if (move_gate and is_staging_gate_move)
+                else None
+            )
             tgt_gate = self.get_gate(portal.target_gate) if (portal and portal.target_gate > 0) else None
             final_gate = tgt_gate or move_gate
             final_map = final_gate.map_id if final_gate else CANONICAL_MAP_IDS.get(norm, -1)

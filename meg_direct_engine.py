@@ -11596,7 +11596,7 @@ rpc.exports = {
             }
             var info = readPlayerInfoSnapshot(false);
             if (info && info.mapId !== undefined && info.mapId >= 0) {
-                return (info.mapId === 9 || info.mapId === 32 || info.mapId === 87 || info.mapId === 120 || info.mapId === 209);
+                return (info.mapId === 9 || info.mapId === 32 || info.mapId === 87 || info.mapId === 209);
             }
         } catch (eDM) {}
         return false;
@@ -12896,7 +12896,8 @@ class MegDirectEngine:
                         if v is not None and v != "":
                             self.offsets[k] = v
                     _safe_log(f"[MegDirectEngine] Đã nạp {len(sec_offsets)} Game Offsets trực tiếp từ RAM (Native C++ Vault).")
-                    return
+                    if is_frozen:
+                        return
         except Exception as e:
             _safe_log(f"[MegDirectEngine] Lỗi trích xuất Native RAM Offsets: {e}")
 
@@ -12905,7 +12906,8 @@ class MegDirectEngine:
             _safe_log("[MegDirectEngine] ⚠️ Chưa có Game Offsets trong RAM — hãy kết nối mạng và Đồng Bộ / Kích Hoạt bản quyền.")
             return
 
-        # 3. CHẾ ĐỘ DEV NỘI BỘ (chỉ hoạt động khi chạy script .py chưa đóng gói)
+        # 3. CHẾ ĐỘ DEV NỘI BỘ (chỉ hoạt động khi chạy script .py chưa đóng gói):
+        # Ưu tiên cập nhật đè từ config/megamu_offsets.json cục bộ để bản dev không bị kẹt offset cũ từ server!
         base_dir = os.path.dirname(os.path.abspath(__file__))
         for p in (
             os.path.join(base_dir, "config", "megamu_offsets.json"),
@@ -13820,13 +13822,19 @@ class MegDirectEngine:
         if not cmd:
             return False
 
-        # MEGAMU chỉ hỗ trợ chuẩn lệnh /m (chuyển đổi toàn bộ /warp và /move sang /m)
+        # Chuẩn hóa lệnh chuyển map trên MEGAMU:
+        # - Chuyển /warp -> /m
+        # - Giữ nguyên '/move <Map Name>' đối với map nhiều từ (Deep Dungeon 1..5, Swamp of Darkness, Kubera Mine, Atlans Abyss 1..3)
+        # - Map 1 từ chuẩn hóa sang '/m <map>'
         if cmd.startswith("/warp "):
-            cmd = "/m " + cmd[6:]
+            arg = cmd[6:].strip()
+            cmd = (f"/move {arg}" if " " in arg else f"/m {arg}") if arg else "/m"
         elif cmd == "/warp":
             cmd = "/m"
         elif cmd.startswith("/move "):
-            cmd = "/m " + cmd[6:]
+            arg = cmd[6:].strip()
+            if arg and (" " not in arg):
+                cmd = f"/m {arg}"
         elif cmd == "/move":
             cmd = "/m"
 
@@ -14951,11 +14959,11 @@ class MegDirectEngine:
         return False
 
     def is_devil_event_map(self) -> bool:
-        """Kiểm tra nhân vật hiện có đang trong map sự kiện Devil Square (Map 9, 32, 87, 120, 209) hay không."""
+        """Kiểm tra nhân vật hiện có đang trong map sự kiện Devil Square (Map 9, 32, 87, 209) hay không."""
         if self.is_ready:
             try:
                 tele = self.get_player_info()
-                if tele and "mapId" in tele and tele["mapId"] in (9, 32, 87, 120, 209):
+                if tele and "mapId" in tele and tele["mapId"] in (9, 32, 87, 209):
                     return True
                 return bool(self._call("isDevilEventMap"))
             except Exception:

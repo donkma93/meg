@@ -1,0 +1,7 @@
+{
+  "mode": "group",
+  "scope": "combined",
+  "auto_stack_first": true,
+  "pause_helper": true,
+  "step_timeout_ms": 800
+}
