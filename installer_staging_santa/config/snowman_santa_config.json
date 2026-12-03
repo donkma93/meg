@@ -26,5 +26,14 @@
     "vit": 10,
     "ene": 10,
     "cmd": 0
-  }
+  },
+  "auto_pt_enabled": true,
+  "auto_pt_scope": "santa_only",
+  "auto_pt_leader": "",
+  "auto_pt_only_own": true,
+  "auto_pt_max_dist": 16,
+  "eco_fps_enabled": true,
+  "eco_fps_limit": 15,
+  "eco_ram_trim_enabled": true,
+  "eco_ram_trim_sec": 60
 }

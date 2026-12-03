@@ -112,6 +112,7 @@ def main() -> int:
         "auto_reset_cycle": True,
         "reset_level_mode": "auto_table",
         "reset_level": 400,
+        "per_account_reset_level": {},
         "return_santa_level": 10,
         "lorencia_x": 70,
         "lorencia_y": 147,
@@ -120,6 +121,15 @@ def main() -> int:
         "min_add_points": 5,
         "stat_mode": "auto_class",
         "stat_ratio": {"str": 40, "agi": 40, "vit": 10, "ene": 10, "cmd": 0},
+        "auto_pt_enabled": True,
+        "auto_pt_scope": "santa_only",
+        "auto_pt_leader": "",
+        "auto_pt_only_own": True,
+        "auto_pt_max_dist": 16,
+        "eco_fps_enabled": True,
+        "eco_fps_limit": 15,
+        "eco_ram_trim_enabled": True,
+        "eco_ram_trim_sec": 60,
     }
     (staging_dir / "config" / "snowman_santa_config.json").write_text(
         json.dumps(default_cfg, ensure_ascii=False, indent=2),
