@@ -1,0 +1,15 @@
+{
+  "tool_path": "C:\\Users\\donpv\\Downloads\\HWID_Launcher_Release\\HWID_Launcher_Project\\bin\\HWIDTool.exe",
+  "exe_path": "C:/Users/donpv/AppData/Local/Programs/MEGAMU/bin/MEGAMU.exe",
+  "dll_path": "C:\\Users\\donpv\\Downloads\\HWID_Launcher_Release\\HWID_Launcher_Project\\bin\\HWIDTool_x64.dll",
+  "wait_ms": 200,
+  "target_proc_name": "",
+  "bypass_mutex": true,
+  "slots": [
+    "Slot_01",
+    "Slot_02",
+    "Slot_03",
+    "Slot_04",
+    "Slot_05"
+  ]
+}
