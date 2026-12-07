@@ -27,7 +27,7 @@ class TestFiveFeaturesFixes(unittest.TestCase):
 
         self.assertEqual(d1, d2, "Root megamu_offsets.json out of sync with config/megamu_offsets.json")
         self.assertEqual(d1, d3, "license-server game_offsets.json out of sync with config/megamu_offsets.json")
-        self.assertEqual(d1["item_storage_move"].upper(), "0X2449C10")
+        self.assertEqual(d1["item_storage_move"].upper(), "0X232D3B0")
 
     def test_02_engine_sync_imports_from_meg_dashboard_core(self):
         import ui.engine_sync as es

@@ -13,6 +13,7 @@
   "auto_reset_cycle": true,
   "reset_level_mode": "auto_table",
   "reset_level": 400,
+  "per_account_reset_level": {},
   "return_santa_level": 10,
   "lorencia_x": 70,
   "lorencia_y": 147,

@@ -93,11 +93,11 @@ STAR_ITEM_ID = 7179     # Group 14, Index 11 (14*512 + 11)
 STAR_ITEM_LEVEL = 1     # +1 = Star of Sacred Birth (Sao vào Santa)
 
 EXTRA_RVAS: Dict[str, str] = {
-    "c2_30_recv": "0x1106E10",
-    "c1_0f_recv": "0x12612F0",
+    "c2_30_recv": "0x114FD40",
+    "c1_0f_recv": "0x129E560",
     "decode_obscured_int": "0x3AC7C0",
-    "get_reset_level": "0x453E50",
-    "leave_santa_d00a": "0x11032A0",
+    "get_reset_level": "0x44EE80",
+    "leave_santa_d00a": "0x1151A00",
 }
 
 CLASS_ID_TO_CODE: Dict[int, str] = {
@@ -607,12 +607,12 @@ def load_offsets() -> Dict[str, Any]:
             except Exception:
                 pass
     return {
-        "game_type_info": "0x54F7A58",
-        "game_update": "0x10F36E0",
+        "game_type_info": "0x560B060",
+        "game_update": "0x11387E0",
         "game_world": "0x200",
         "world_scene_index": "0x20",
         "viewport": "0x110",
-        "data_get_instance": "0xCE4FE0",
+        "data_get_instance": "0xD1C180",
         "player_name": "0x28",
         "player_level": "0x30",
         "player_class": "0x34",
@@ -628,25 +628,25 @@ def load_offsets() -> Dict[str, Any]:
         "auto_move_type": "0x4C4",
         "auto_move_helper": "0x4C8",
         "auto_move_dest": "0x4D0",
-        "move_to": "0xC23BA0",
-        "stop_auto_move": "0xC212A0",
-        "helper_start": "0x28EA770",
-        "helper_stop": "0x28EB320",
-        "helper_send_bf51": "0x28F6CE0",
-        "chat_send": "0x1363140",
-        "static_chat_send": "0xFB7F60",
+        "move_to": "0xC85840",
+        "stop_auto_move": "0xC857F0",
+        "helper_start": "0x4705D0",
+        "helper_stop": "0x469570",
+        "helper_send_bf51": "0x471FB0",
+        "chat_send": "0x13D5880",
+        "static_chat_send": "0xFF2330",
         "ui_chat_frame": "0x50",
-        "npc_talk": "0x1105A00",
-        "npc_send_talk": "0x11029D0",
-        "mdialog_confirm_yes": "0x1DEC960",
-        "button_press": "0x486B260",
-        "unity_event_invoke": "0x47A4F10",
-        "party_invite_by_key": "0x15389B0",
-        "set_target_framerate": "0x4749F50",
-        "get_target_framerate": "0x4749F00",
-        "set_vsync_count": "0x475F020",
-        "get_vsync_count": "0x475EFD0",
-        "gs_send": "0x12807C0",
+        "npc_talk": "0x114C120",
+        "npc_send_talk": "0x1151650",
+        "mdialog_confirm_yes": "0x1C7E560",
+        "button_press": "0x4762C00",
+        "unity_event_invoke": "0x469C8B0",
+        "party_invite_by_key": "0x14CBAC0",
+        "set_target_framerate": "0x46418F0",
+        "get_target_framerate": "0x46418A0",
+        "set_vsync_count": "0x46569C0",
+        "get_vsync_count": "0x4656970",
+        "gs_send": "0x12BDEA0",
     }
 
 
@@ -714,48 +714,48 @@ var nativeGetTargetFps = null;
 var nativeSetVSyncCount = null;
 var nativeGetVSyncCount = null;
 try {
-    var stfOff = off("set_target_framerate", "0x4749F50");
+    var stfOff = off("set_target_framerate", "0x46418F0");
     if (stfOff > 0) nativeSetTargetFps = new NativeFunction(base.add(stfOff), "void", ["int"]);
 } catch (eSTF) {}
 try {
-    var gtfOff = off("get_target_framerate", "0x4749F00");
+    var gtfOff = off("get_target_framerate", "0x46418A0");
     if (gtfOff > 0) nativeGetTargetFps = new NativeFunction(base.add(gtfOff), "int", []);
 } catch (eGTF) {}
 try {
-    var svcOff = off("set_vsync_count", "0x475F020");
+    var svcOff = off("set_vsync_count", "0x46569C0");
     if (svcOff > 0) nativeSetVSyncCount = new NativeFunction(base.add(svcOff), "void", ["int"]);
 } catch (eSVC) {}
 try {
-    var gvcOff = off("get_vsync_count", "0x475EFD0");
+    var gvcOff = off("get_vsync_count", "0x4656970");
     if (gvcOff > 0) nativeGetVSyncCount = new NativeFunction(base.add(gvcOff), "int", []);
 } catch (eGVC) {}
 
-var moveToNative = new NativeFunction(base.add(off("move_to", "0xC23BA0")), "bool", ["pointer", "pointer", "float", "pointer", "bool", "bool", "pointer"]);
-var nativeStopAutoMove = new NativeFunction(base.add(off("stop_auto_move", "0xC212A0")), "void", ["pointer", "bool", "pointer"]);
-var nativeStartHelper = new NativeFunction(base.add(off("helper_start", "0x28EA770")), "void", ["pointer", "pointer"]);
-var nativeStopHelper = new NativeFunction(base.add(off("helper_stop", "0x28EB320")), "void", ["pointer", "pointer"]);
-var nativeHelperSendBf51 = new NativeFunction(base.add(off("helper_send_bf51", "0x28F6CE0")), "void", ["int", "pointer"]);
-var nativeNpcTalk = new NativeFunction(base.add(off("npc_talk", "0x1105A00")), "void", ["pointer", "pointer", "pointer"]);
-var nativeNpcSendTalk = new NativeFunction(base.add(off("npc_send_talk", "0x11029D0")), "void", ["pointer", "pointer"]);
-var nativeStaticChatSend = new NativeFunction(base.add(off("static_chat_send", "0xFB7F60")), "void", ["pointer", "pointer"]);
-var nativeChatFrameSend = new NativeFunction(base.add(off("chat_send", "0x1363140")), "void", ["pointer", "pointer", "bool", "pointer"]);
-var nativeMDialogConfirmYes = new NativeFunction(base.add(off("mdialog_confirm_yes", "0x1DEC960")), "void", ["pointer", "pointer"]);
+var moveToNative = new NativeFunction(base.add(off("move_to", "0xC85840")), "bool", ["pointer", "pointer", "float", "pointer", "bool", "bool", "pointer"]);
+var nativeStopAutoMove = new NativeFunction(base.add(off("stop_auto_move", "0xC857F0")), "void", ["pointer", "bool", "pointer"]);
+var nativeStartHelper = new NativeFunction(base.add(off("helper_start", "0x4705D0")), "void", ["pointer", "pointer"]);
+var nativeStopHelper = new NativeFunction(base.add(off("helper_stop", "0x469570")), "void", ["pointer", "pointer"]);
+var nativeHelperSendBf51 = new NativeFunction(base.add(off("helper_send_bf51", "0x471FB0")), "void", ["int", "pointer"]);
+var nativeNpcTalk = new NativeFunction(base.add(off("npc_talk", "0x114C120")), "void", ["pointer", "pointer", "pointer"]);
+var nativeNpcSendTalk = new NativeFunction(base.add(off("npc_send_talk", "0x1151650")), "void", ["pointer", "pointer"]);
+var nativeStaticChatSend = new NativeFunction(base.add(off("static_chat_send", "0xFF2330")), "void", ["pointer", "pointer"]);
+var nativeChatFrameSend = new NativeFunction(base.add(off("chat_send", "0x13D5880")), "void", ["pointer", "pointer", "bool", "pointer"]);
+var nativeMDialogConfirmYes = new NativeFunction(base.add(off("mdialog_confirm_yes", "0x1C7E560")), "void", ["pointer", "pointer"]);
 var nativeButtonPress = null;
 var nativeUnityEventInvoke = null;
 var nativePartyInviteByKey = null;
 try {
-    var bpOff = off("button_press", "0x486B260");
+    var bpOff = off("button_press", "0x4762C00");
     if (bpOff > 0) nativeButtonPress = new NativeFunction(base.add(bpOff), "void", ["pointer", "pointer"]);
 } catch (eBP0) {}
 try {
-    var ueiOff = off("unity_event_invoke", "0x47A4F10");
+    var ueiOff = off("unity_event_invoke", "0x469C8B0");
     if (ueiOff > 0) nativeUnityEventInvoke = new NativeFunction(base.add(ueiOff), "void", ["pointer", "pointer"]);
 } catch (eUE0) {}
 try {
-    var pibkOff = off("party_invite_by_key", "0x15389B0");
+    var pibkOff = off("party_invite_by_key", "0x14CBAC0");
     if (pibkOff > 0) nativePartyInviteByKey = new NativeFunction(base.add(pibkOff), "void", ["int", "pointer"]);
 } catch (ePI0) {}
-var nativeDataGetInst = new NativeFunction(base.add(off("data_get_instance", "0xCE4FE0")), "pointer", ["pointer"]);
+var nativeDataGetInst = new NativeFunction(base.add(off("data_get_instance", "0xD1C180")), "pointer", ["pointer"]);
 var nativeDecodeObscuredInt = new NativeFunction(base.add(parseInt(EXTRA.decode_obscured_int, 16)), "int", ["pointer", "pointer"]);
 var nativeGetResetLevel = new NativeFunction(base.add(parseInt(EXTRA.get_reset_level, 16)), "int", ["pointer", "int", "pointer"]);
 var nativeLeaveSantaD00A = new NativeFunction(base.add(parseInt(EXTRA.leave_santa_d00a, 16)), "void", ["pointer"]);
@@ -807,7 +807,7 @@ function decodeHeader(bytes) {
 }
 
 function getGameInstance() {
-    var ti = base.add(off("game_type_info", "0x54F7A58")).readPointer();
+    var ti = base.add(off("game_type_info", "0x560B060")).readPointer();
     if (!ti || ti.isNull()) return ptr(0);
     var sf = ti.add(0xB8).readPointer();
     if (!sf || sf.isNull()) return ptr(0);
@@ -1277,7 +1277,7 @@ var ecoFpsApplied = false;
 function installMainThreadHook() {
     if (mainThreadInstalled) return true;
     mainThreadInstalled = true;
-    Interceptor.attach(base.add(off("game_update", "0x10F36E0")), {
+    Interceptor.attach(base.add(off("game_update", "0x11387E0")), {
         onEnter: function(args) {
             if (shuttingDown) return;
             try {
@@ -1570,20 +1570,20 @@ function setSniffer(active) {
     if (snifferInstalled || !watchActive) return true;
     snifferInstalled = true;
 
-    Interceptor.attach(base.add(off("npc_talk", "0x1105A00")), {
+    Interceptor.attach(base.add(off("npc_talk", "0x114C120")), {
         onEnter: function(args) {
             if (!watchActive) return;
             send({ ev: "pkt_npc_talk", body: readBodyInfo(args[1]) });
         }
     });
-    Interceptor.attach(base.add(off("npc_send_talk", "0x11029D0")), {
+    Interceptor.attach(base.add(off("npc_send_talk", "0x1151650")), {
         onEnter: function(args) {
             if (!watchActive) return;
             send({ ev: "pkt_npc_send_talk", body: readBodyInfo(args[0]) });
         }
     });
     var SPAM = { "0E": 1, "D4": 1, "D7": 1, "DF": 1, "18": 1, "19": 1, "1E": 1 };
-    Interceptor.attach(base.add(off("gs_send", "0x12807C0")), {
+    Interceptor.attach(base.add(off("gs_send", "0x12BDEA0")), {
         onEnter: function(args) {
             if (!watchActive) return;
             var bytes = readByteArray(args[1]);

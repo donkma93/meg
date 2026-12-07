@@ -89,7 +89,18 @@ def main() -> int:
     # 2. Prepare clean staging directory
     staging_dir = BASE_DIR / "installer_staging_santa"
     if staging_dir.exists():
-        shutil.rmtree(staging_dir)
+        try:
+            shutil.rmtree(staging_dir)
+        except PermissionError:
+            # OneDrive có thể khóa thư mục con khi rmtree; xóa file bên trong tại chỗ
+            for p in sorted(staging_dir.rglob("*"), reverse=True):
+                try:
+                    if p.is_file() or p.is_symlink():
+                        p.unlink()
+                    elif p.is_dir():
+                        p.rmdir()
+                except OSError:
+                    pass
     (staging_dir / "config").mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(exe_path, staging_dir / "MEGAMU_Santa_Auto.exe")
