@@ -12,7 +12,7 @@ kèm vòng lặp Auto Reset khép kín (vì server chặn /reset trong Map 62 & 
    - [Map 62 - Santa Town]: Tự chạy tới tọa độ đích (chung hoặc riêng từng acc),
      giữ/fix tọa độ và tự bật MuHelper farm quái.
    - [Đạt mốc Level Reset]: Tự tắt MuHelper → rời Santa về Lorencia (/m lorencia,
-     dự phòng C1:D0:0A) → gửi /reset → xác nhận về Level 1.
+     tuyệt đối không bắn gói C1:D0:0A không hợp lệ) → gửi /reset → xác nhận về Level 1.
    - [Tự cộng Point]: Tự động cộng điểm dư bằng /f /a /v /e /c theo Class (16 class)
      hoặc theo tỷ lệ STR/AGI/VIT/ENE/CMD tùy chỉnh.
    - [Cày Lv 1 → Lv 10 tại Lorencia]: Tự chạy ra bãi Lorencia đã cấu hình (mặc định 70, 147),
@@ -59,13 +59,19 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -75,7 +81,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 BASE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
@@ -97,7 +103,6 @@ EXTRA_RVAS: Dict[str, str] = {
     "c1_0f_recv": "0x129E560",
     "decode_obscured_int": "0x3AC7C0",
     "get_reset_level": "0x44EE80",
-    "leave_santa_d00a": "0x1151A00",
 }
 
 CLASS_ID_TO_CODE: Dict[int, str] = {
@@ -198,9 +203,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Auto Party với nhau khi ở trong map
     "auto_pt_enabled": True,
     "auto_pt_scope": "santa_only",  # "santa_only" | "santa_and_lor" | "any_map"
-    "auto_pt_leader": "",           # "" = Tự động chia nhóm 5, hoặc tên nhân vật ưu tiên làm chủ PT
-    "auto_pt_only_own": True,       # Chỉ tự động chấp nhận lời mời từ các acc trong danh sách quản lý
+    "auto_pt_leader": "",           # "" = Tự động chia nhóm 5, hoặc tên nhân vật ưu tiên làm chủ PT (cho acc Tự do)
+    "auto_pt_only_own": True,       # Chỉ tự động chấp nhận lời mời từ các acc trong cùng nhóm / danh sách quản lý
     "auto_pt_max_dist": 16,         # Khoảng cách tối đa (ô) trong map để gửi mời PT
+    # Nhiều nhóm Party độc lập, mỗi Party 1 tọa độ đích Map Santa (62) & (tùy chọn) bãi Lorencia riêng
+    "party_groups": [],             # [{"id","name","leader","santa_x","santa_y","use_custom_lor","lor_x","lor_y","members","color"}]
     # Eco Mode: Tiết kiệm RAM & Giới hạn FPS khi treo nhiều acc
     "eco_fps_enabled": True,
     "eco_fps_limit": 15,
@@ -288,6 +295,25 @@ QFrame[surface="stripEco"] {
     background-color: #091a17;
     border: 1px solid #164e3f;
     border-radius: 7px;
+}
+QFrame[surface="settingCard"] {
+    background-color: #0b1222;
+    border: 1px solid #1e2d45;
+    border-radius: 8px;
+}
+QScrollArea {
+    background-color: transparent;
+    border: none;
+}
+QPushButton[compact="true"] {
+    padding: 2px 7px;
+    font-size: 11px;
+    border-radius: 4px;
+}
+QTableWidget QSpinBox, QTableWidget QComboBox {
+    padding: 1px 4px;
+    min-height: 22px;
+    font-size: 11px;
 }
 """
 
@@ -381,6 +407,266 @@ def is_map_eligible_for_auto_pt(map_id: int, scope: str = "santa_only") -> bool:
     return map_id == SANTA_TOWN_MAP
 
 
+PARTY_GROUP_COLORS: List[str] = [
+    "#38bdf8",  # Cyan
+    "#4ade80",  # Emerald
+    "#fbbf24",  # Amber
+    "#c084fc",  # Purple
+    "#f472b6",  # Pink
+    "#fb923c",  # Orange
+    "#2dd4bf",  # Teal
+    "#818cf8",  # Indigo
+]
+
+
+def _clamp_coord(val: Any, default: int) -> int:
+    try:
+        return max(0, min(255, int(val)))
+    except Exception:
+        return max(0, min(255, int(default)))
+
+
+def normalize_party_groups(
+    raw_groups: Any,
+    *,
+    default_santa_x: int = 205,
+    default_santa_y: int = 25,
+    default_lor_x: int = 70,
+    default_lor_y: int = 147,
+) -> List[Dict[str, Any]]:
+    """Chuẩn hóa danh sách nhóm Party: đảm bảo ID/màu/tọa độ hợp lệ và mỗi nhân vật chỉ thuộc tối đa 1 nhóm."""
+    if not isinstance(raw_groups, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+    seen_chars_low: set = set()
+
+    for idx, raw in enumerate(raw_groups):
+        if not isinstance(raw, dict):
+            continue
+        base_id = str(raw.get("id", "") or "").strip() or f"pt_{idx + 1}"
+        gid = base_id
+        suffix = 2
+        while gid in seen_ids:
+            gid = f"{base_id}_{suffix}"
+            suffix += 1
+        seen_ids.add(gid)
+
+        name = str(raw.get("name", "") or "").strip() or f"Party {len(out) + 1}"
+        color = str(raw.get("color", "") or "").strip()
+        if not color.startswith("#") or len(color) not in (4, 7):
+            color = PARTY_GROUP_COLORS[len(out) % len(PARTY_GROUP_COLORS)]
+
+        sx = _clamp_coord(raw.get("santa_x", default_santa_x), default_santa_x)
+        sy = _clamp_coord(raw.get("santa_y", default_santa_y), default_santa_y)
+        use_custom_lor = bool(raw.get("use_custom_lor", False))
+        lx = _clamp_coord(raw.get("lor_x", default_lor_x), default_lor_x)
+        ly = _clamp_coord(raw.get("lor_y", default_lor_y), default_lor_y)
+
+        members: List[str] = []
+        raw_members = raw.get("members") or []
+        if isinstance(raw_members, list):
+            for m in raw_members:
+                nm = str(m or "").strip()
+                low = nm.lower()
+                if not nm or low in seen_chars_low:
+                    continue
+                seen_chars_low.add(low)
+                members.append(nm)
+
+        leader = str(raw.get("leader", "") or "").strip()
+        if leader and leader.lower() not in {m.lower() for m in members}:
+            leader = ""
+
+        out.append({
+            "id": gid,
+            "name": name,
+            "leader": leader,
+            "santa_x": sx,
+            "santa_y": sy,
+            "use_custom_lor": use_custom_lor,
+            "lor_x": lx,
+            "lor_y": ly,
+            "members": members,
+            "color": color,
+        })
+    return out
+
+
+def find_party_group_for_char(
+    party_groups: Optional[List[Dict[str, Any]]],
+    char_name: str,
+) -> Optional[Dict[str, Any]]:
+    """Tìm nhóm Party chứa nhân vật (so khớp không phân biệt hoa/thường)."""
+    target = str(char_name or "").strip().lower()
+    if not target or not party_groups:
+        return None
+    for grp in party_groups:
+        for m in (grp.get("members") or []):
+            if str(m or "").strip().lower() == target:
+                return grp
+    return None
+
+
+def resolve_char_santa_dest(
+    char_name: str,
+    cfg: Dict[str, Any],
+) -> Tuple[int, int, str, Optional[Dict[str, Any]]]:
+    """
+    Xác định tọa độ đích Map Santa (62) cho nhân vật theo thứ tự ưu tiên:
+    1) Tọa độ riêng của từng acc (`per_account_dest`) -> source = "custom"
+    2) Tọa độ của nhóm Party mà acc đang thuộc về (`party_groups`) -> source = "party"
+    3) Tọa độ chung mặc định (`santa_dest_x`, `santa_dest_y`) -> source = "default"
+    Trả về (x, y, source, group_or_none).
+    """
+    def_x = _clamp_coord(cfg.get("santa_dest_x", 205), 205)
+    def_y = _clamp_coord(cfg.get("santa_dest_y", 25), 25)
+    cname = str(char_name or "").strip()
+    grp = find_party_group_for_char(cfg.get("party_groups"), cname) if cname else None
+
+    per = cfg.get("per_account_dest") or {}
+    if cname and isinstance(per, dict):
+        entry = per.get(cname)
+        if not isinstance(entry, dict):
+            clow = cname.lower()
+            for k, v in per.items():
+                if str(k).strip().lower() == clow and isinstance(v, dict):
+                    entry = v
+                    break
+        if isinstance(entry, dict):
+            return (
+                _clamp_coord(entry.get("x", def_x), def_x),
+                _clamp_coord(entry.get("y", def_y), def_y),
+                "custom",
+                grp,
+            )
+
+    if grp is not None:
+        return (
+            _clamp_coord(grp.get("santa_x", def_x), def_x),
+            _clamp_coord(grp.get("santa_y", def_y), def_y),
+            "party",
+            grp,
+        )
+
+    return def_x, def_y, "default", None
+
+
+def resolve_char_lorencia_dest(
+    char_name: str,
+    cfg: Dict[str, Any],
+) -> Tuple[int, int, str, Optional[Dict[str, Any]]]:
+    """
+    Xác định bãi cày Lorencia (Map 0) cho nhân vật:
+    1) Nếu thuộc nhóm Party có bật `use_custom_lor` -> dùng tọa độ Lorencia của Party ("party")
+    2) Ngược lại -> dùng bãi Lorencia chung ("default")
+    """
+    def_x = _clamp_coord(cfg.get("lorencia_x", 70), 70)
+    def_y = _clamp_coord(cfg.get("lorencia_y", 147), 147)
+    cname = str(char_name or "").strip()
+    grp = find_party_group_for_char(cfg.get("party_groups"), cname) if cname else None
+    if grp is not None and bool(grp.get("use_custom_lor", False)):
+        return (
+            _clamp_coord(grp.get("lor_x", def_x), def_x),
+            _clamp_coord(grp.get("lor_y", def_y), def_y),
+            "party",
+            grp,
+        )
+    return def_x, def_y, "default", grp
+
+
+def resolve_allowed_party_names(
+    char_name: str,
+    managed_names: List[str],
+    party_groups: Optional[List[Dict[str, Any]]],
+) -> List[str]:
+    """
+    Xác định danh sách tên nhân vật được phép tự động chấp nhận lời mời Party:
+    - Nếu nhân vật thuộc 1 nhóm Party cố định -> CHỈ chấp nhận lời mời từ thành viên cùng nhóm đó.
+    - Nếu nhân vật ở chế độ Tự do -> CHỈ chấp nhận từ các acc Tự do khác (không thuộc nhóm Party cố định nào).
+    """
+    groups = party_groups or []
+    if not groups:
+        return list(managed_names)
+
+    grp = find_party_group_for_char(groups, char_name)
+    if grp is not None:
+        return [str(m).strip() for m in (grp.get("members") or []) if str(m).strip()]
+
+    assigned_low = {
+        str(m).strip().lower()
+        for g in groups
+        for m in (g.get("members") or [])
+        if str(m).strip()
+    }
+    return [
+        str(n).strip()
+        for n in managed_names
+        if str(n).strip() and str(n).strip().lower() not in assigned_low
+    ]
+
+
+def auto_split_accounts_into_parties(
+    char_names: List[str],
+    existing_groups: Optional[List[Dict[str, Any]]] = None,
+    *,
+    default_santa_x: int = 205,
+    default_santa_y: int = 25,
+    default_lor_x: int = 70,
+    default_lor_y: int = 147,
+    max_size: int = 5,
+) -> List[Dict[str, Any]]:
+    """Tự động chia danh sách nhân vật thành nhiều nhóm Party (mỗi nhóm tối đa 5 acc), giữ nguyên tọa độ nhóm cũ nếu có."""
+    clean_names: List[str] = []
+    seen_low: set = set()
+    for nm in char_names:
+        s = str(nm or "").strip()
+        low = s.lower()
+        if s and low not in seen_low:
+            seen_low.add(low)
+            clean_names.append(s)
+
+    if not clean_names:
+        return normalize_party_groups(
+            existing_groups or [],
+            default_santa_x=default_santa_x,
+            default_santa_y=default_santa_y,
+            default_lor_x=default_lor_x,
+            default_lor_y=default_lor_y,
+        )
+
+    old_list = list(existing_groups or [])
+    chunk_sz = max(1, min(5, int(max_size or 5)))
+    new_groups: List[Dict[str, Any]] = []
+
+    for idx in range(0, len(clean_names), chunk_sz):
+        g_idx = idx // chunk_sz
+        chunk = clean_names[idx: idx + chunk_sz]
+        old = old_list[g_idx] if g_idx < len(old_list) and isinstance(old_list[g_idx], dict) else {}
+        old_lead = str(old.get("leader", "") or "").strip()
+        lead = old_lead if old_lead.lower() in {m.lower() for m in chunk} else ""
+        new_groups.append({
+            "id": str(old.get("id", "") or f"pt_{g_idx + 1}"),
+            "name": str(old.get("name", "") or f"Party {g_idx + 1}"),
+            "leader": lead,
+            "santa_x": _clamp_coord(old.get("santa_x", default_santa_x), default_santa_x),
+            "santa_y": _clamp_coord(old.get("santa_y", default_santa_y), default_santa_y),
+            "use_custom_lor": bool(old.get("use_custom_lor", False)),
+            "lor_x": _clamp_coord(old.get("lor_x", default_lor_x), default_lor_x),
+            "lor_y": _clamp_coord(old.get("lor_y", default_lor_y), default_lor_y),
+            "members": chunk,
+            "color": str(old.get("color", "") or PARTY_GROUP_COLORS[g_idx % len(PARTY_GROUP_COLORS)]),
+        })
+
+    return normalize_party_groups(
+        new_groups,
+        default_santa_x=default_santa_x,
+        default_santa_y=default_santa_y,
+        default_lor_x=default_lor_x,
+        default_lor_y=default_lor_y,
+    )
+
+
 def plan_party_invites(
     accounts: List[Dict[str, Any]],
     *,
@@ -389,30 +675,17 @@ def plan_party_invites(
     max_dist: float = 16.0,
     busy_leader_pids: Optional[set] = None,
     busy_target_pids: Optional[set] = None,
+    party_groups: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Lập kế hoạch gửi lời mời PT giữa các tài khoản đang cùng ở trong map hợp lệ.
-    - Mỗi chủ PT chỉ phát tối đa 1 lời mời mỗi chu kỳ để tránh đè request phía server MU.
-    - Ưu tiên lấp đầy các nhóm PT đã có (< 5 người) trước khi tạo nhóm mới từ các acc solo.
-    - Hỗ trợ tự chia nhiều nhóm 5 người khi có > 5 tài khoản cùng map.
-    - Nếu chỉ định `preferred_leader`, chỉ ưu tiên acc đó làm chủ PT chính (khi acc đó đang ở trong map).
+    - Hỗ trợ nhiều nhóm Party cố định (`party_groups`): mỗi nhóm chỉ ghép PT nội bộ với nhau,
+      tuyệt đối không mời chéo sang nhóm khác kể cả khi đứng gần nhau (ví dụ ở cửa Map 62 / Lorencia),
+      và nhiều nhóm có thể phát lời mời song song trong cùng 1 chu kỳ.
+    - Các tài khoản không thuộc nhóm nào ("Tự do") được ghép riêng với nhau theo logic tự động / `preferred_leader`.
     """
     busy_leaders = set(busy_leader_pids or ())
     busy_targets = set(busy_target_pids or ())
-    pref_low = str(preferred_leader or "").strip().lower()
-
-    by_map: Dict[int, List[Dict[str, Any]]] = {}
-    for acc in accounts:
-        if not acc or acc.get("ok") is False:
-            continue
-        pid = int(acc.get("pid", 0) or 0)
-        pname = str(acc.get("player", "") or "").strip()
-        mid = int(acc.get("mapId", -1))
-        if pid <= 0 or not pname or not is_map_eligible_for_auto_pt(mid, scope):
-            continue
-        by_map.setdefault(mid, []).append(acc)
-
-    invites: List[Dict[str, Any]] = []
 
     def _within_dist(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
         if max_dist <= 0:
@@ -433,116 +706,171 @@ def plan_party_invites(
             cnt = max(1, len(members))
         return in_pt, is_lead, cnt, set(members)
 
-    for mid, group in sorted(by_map.items()):
-        if len(group) < 2:
-            continue
-        group_sorted = sorted(group, key=lambda a: int(a.get("pid", 0)))
-
-        existing_leaders: List[Tuple[int, Dict[str, Any], set]] = []
-        solos: List[Dict[str, Any]] = []
-        for acc in group_sorted:
-            in_pt, is_lead, cnt, mset = _pt_state(acc)
-            if not in_pt:
-                solos.append(acc)
-            elif is_lead and cnt < 5:
-                existing_leaders.append((cnt, acc, mset))
-
-        if not solos:
-            continue
-
-        # Trường hợp người dùng chỉ định Chủ PT cụ thể
-        if pref_low:
-            pref_acc = next(
-                (a for a in group_sorted if str(a.get("player", "")).strip().lower() == pref_low),
-                None,
-            )
-            if pref_acc is None:
+    def _plan_single_pool(
+        pool_accounts: List[Dict[str, Any]],
+        pool_preferred_leader: str,
+        group_id: str = "",
+        group_name: str = "",
+    ) -> List[Dict[str, Any]]:
+        pref_low = str(pool_preferred_leader or "").strip().lower()
+        by_map: Dict[int, List[Dict[str, Any]]] = {}
+        for acc in pool_accounts:
+            if not acc or acc.get("ok") is False:
                 continue
-            p_pid = int(pref_acc["pid"])
-            p_name = str(pref_acc["player"]).strip()
-            in_pt, is_lead, cnt, mset = _pt_state(pref_acc)
-            can_lead = (not in_pt) or (is_lead and cnt < 5)
-            if not can_lead or p_pid in busy_leaders:
+            pid = int(acc.get("pid", 0) or 0)
+            pname = str(acc.get("player", "") or "").strip()
+            mid = int(acc.get("mapId", -1))
+            if pid <= 0 or not pname or not is_map_eligible_for_auto_pt(mid, scope):
                 continue
-            for tgt in solos:
-                t_pid = int(tgt["pid"])
-                t_name = str(tgt["player"]).strip()
-                if t_pid == p_pid or t_pid in busy_targets:
-                    continue
-                if t_name.lower() in mset:
-                    continue
-                if _within_dist(pref_acc, tgt):
-                    invites.append({
-                        "leader_pid": p_pid,
-                        "leader_name": p_name,
-                        "target_pid": t_pid,
-                        "target_name": t_name,
-                        "map_id": mid,
-                    })
-                    break
-            continue
+            by_map.setdefault(mid, []).append(acc)
 
-        # Chế độ Tự động:
-        # 1) Ưu tiên lấp đầy các chủ PT đã có (< 5 thành viên) trong cùng map (đông nhất trước)
-        claimed_targets: set = set()
-        existing_leaders.sort(key=lambda item: (-item[0], int(item[1]["pid"])))
-        has_open_existing_leader = len(existing_leaders) > 0
+        pool_invites: List[Dict[str, Any]] = []
 
-        for cnt, lead_acc, mset in existing_leaders:
-            l_pid = int(lead_acc["pid"])
-            l_name = str(lead_acc["player"]).strip()
-            if l_pid in busy_leaders:
+        def _make_invite(l_pid: int, l_name: str, t_pid: int, t_name: str, mid: int) -> Dict[str, Any]:
+            item = {
+                "leader_pid": l_pid,
+                "leader_name": l_name,
+                "target_pid": t_pid,
+                "target_name": t_name,
+                "map_id": mid,
+            }
+            if group_id:
+                item["group_id"] = group_id
+                item["group_name"] = group_name
+            return item
+
+        for mid, group in sorted(by_map.items()):
+            if len(group) < 2:
                 continue
-            for tgt in solos:
-                t_pid = int(tgt["pid"])
-                t_name = str(tgt["player"]).strip()
-                if t_pid == l_pid or t_pid in claimed_targets or t_pid in busy_targets:
-                    continue
-                if t_name.lower() in mset:
-                    continue
-                if _within_dist(lead_acc, tgt):
-                    invites.append({
-                        "leader_pid": l_pid,
-                        "leader_name": l_name,
-                        "target_pid": t_pid,
-                        "target_name": t_name,
-                        "map_id": mid,
-                    })
-                    claimed_targets.add(t_pid)
-                    break
+            group_sorted = sorted(group, key=lambda a: int(a.get("pid", 0)))
 
-        # Chỉ giữ lại các acc solo không nằm trong tầm mời của bất kỳ chủ PT đang mở slot nào
-        # (nếu đang trong tầm 1 chủ PT còn chỗ trống, chờ chủ PT đó mời để tránh tách nhóm rời rạc).
-        unmatched_solos = [
-            s for s in solos
-            if int(s["pid"]) not in claimed_targets
-            and not any(_within_dist(lead_acc, s) for _, lead_acc, _ in existing_leaders)
-        ]
+            existing_leaders: List[Tuple[int, Dict[str, Any], set]] = []
+            solos: List[Dict[str, Any]] = []
+            for acc in group_sorted:
+                in_pt, is_lead, cnt, mset = _pt_state(acc)
+                if not in_pt:
+                    solos.append(acc)
+                elif is_lead and cnt < 5:
+                    existing_leaders.append((cnt, acc, mset))
 
-        # 2) Với các acc solo không gần chủ PT nào đang mở → bầu 1 acc solo làm chủ PT và mời 1 acc solo gần đó
-        if len(unmatched_solos) >= 2:
-            for idx, lead_acc in enumerate(unmatched_solos):
+            if not solos:
+                continue
+
+            # Trường hợp chỉ định Chủ PT cụ thể cho nhóm / pool
+            if pref_low:
+                pref_acc = next(
+                    (a for a in group_sorted if str(a.get("player", "")).strip().lower() == pref_low),
+                    None,
+                )
+                if pref_acc is None:
+                    continue
+                p_pid = int(pref_acc["pid"])
+                p_name = str(pref_acc["player"]).strip()
+                in_pt, is_lead, cnt, mset = _pt_state(pref_acc)
+                can_lead = (not in_pt) or (is_lead and cnt < 5)
+                if not can_lead or p_pid in busy_leaders:
+                    continue
+                for tgt in solos:
+                    t_pid = int(tgt["pid"])
+                    t_name = str(tgt["player"]).strip()
+                    if t_pid == p_pid or t_pid in busy_targets:
+                        continue
+                    if t_name.lower() in mset:
+                        continue
+                    if _within_dist(pref_acc, tgt):
+                        pool_invites.append(_make_invite(p_pid, p_name, t_pid, t_name, mid))
+                        break
+                continue
+
+            # Chế độ Tự động:
+            # 1) Ưu tiên lấp đầy các chủ PT đã có (< 5 thành viên) trong cùng map (đông nhất trước)
+            claimed_targets: set = set()
+            existing_leaders.sort(key=lambda item: (-item[0], int(item[1]["pid"])))
+
+            for cnt, lead_acc, mset in existing_leaders:
                 l_pid = int(lead_acc["pid"])
                 l_name = str(lead_acc["player"]).strip()
                 if l_pid in busy_leaders:
                     continue
-                for tgt in unmatched_solos[idx + 1:]:
+                for tgt in solos:
                     t_pid = int(tgt["pid"])
                     t_name = str(tgt["player"]).strip()
-                    if t_pid in claimed_targets or t_pid in busy_targets:
+                    if t_pid == l_pid or t_pid in claimed_targets or t_pid in busy_targets:
+                        continue
+                    if t_name.lower() in mset:
                         continue
                     if _within_dist(lead_acc, tgt):
-                        invites.append({
-                            "leader_pid": l_pid,
-                            "leader_name": l_name,
-                            "target_pid": t_pid,
-                            "target_name": t_name,
-                            "map_id": mid,
-                        })
+                        pool_invites.append(_make_invite(l_pid, l_name, t_pid, t_name, mid))
                         claimed_targets.add(t_pid)
                         break
-                if invites and invites[-1]["map_id"] == mid:
-                    break
+
+            # Chỉ giữ lại các acc solo không nằm trong tầm mời của bất kỳ chủ PT đang mở slot nào
+            unmatched_solos = [
+                s for s in solos
+                if int(s["pid"]) not in claimed_targets
+                and not any(_within_dist(lead_acc, s) for _, lead_acc, _ in existing_leaders)
+            ]
+
+            # 2) Với các acc solo không gần chủ PT nào đang mở → bầu 1 acc solo làm chủ PT và mời 1 acc solo gần đó
+            if len(unmatched_solos) >= 2:
+                for idx, lead_acc in enumerate(unmatched_solos):
+                    l_pid = int(lead_acc["pid"])
+                    l_name = str(lead_acc["player"]).strip()
+                    if l_pid in busy_leaders:
+                        continue
+                    for tgt in unmatched_solos[idx + 1:]:
+                        t_pid = int(tgt["pid"])
+                        t_name = str(tgt["player"]).strip()
+                        if t_pid in claimed_targets or t_pid in busy_targets:
+                            continue
+                        if _within_dist(lead_acc, tgt):
+                            pool_invites.append(_make_invite(l_pid, l_name, t_pid, t_name, mid))
+                            claimed_targets.add(t_pid)
+                            break
+                    if pool_invites and pool_invites[-1]["map_id"] == mid:
+                        break
+
+        return pool_invites
+
+    norm_groups = normalize_party_groups(party_groups) if party_groups else []
+    if not norm_groups:
+        return _plan_single_pool(accounts, preferred_leader)
+
+    # Phân tách tài khoản theo từng nhóm Party cố định + nhóm Tự do (cô lập hoàn toàn giữa các nhóm)
+    char_to_gid: Dict[str, str] = {}
+    for g in norm_groups:
+        gid = g["id"]
+        for m in g.get("members") or []:
+            char_to_gid[str(m).strip().lower()] = gid
+
+    buckets: Dict[str, List[Dict[str, Any]]] = {g["id"]: [] for g in norm_groups}
+    unassigned: List[Dict[str, Any]] = []
+    for acc in accounts:
+        if not acc or acc.get("ok") is False:
+            continue
+        pname = str(acc.get("player", "") or "").strip().lower()
+        gid = char_to_gid.get(pname)
+        if gid:
+            buckets[gid].append(acc)
+        else:
+            unassigned.append(acc)
+
+    invites: List[Dict[str, Any]] = []
+    for g in norm_groups:
+        gid = g["id"]
+        pool = buckets.get(gid) or []
+        if len(pool) >= 2:
+            invites.extend(
+                _plan_single_pool(
+                    pool,
+                    str(g.get("leader", "") or ""),
+                    group_id=gid,
+                    group_name=str(g.get("name", gid)),
+                )
+            )
+
+    if len(unassigned) >= 2:
+        invites.extend(_plan_single_pool(unassigned, preferred_leader))
 
     return invites
 
@@ -646,6 +974,7 @@ def load_offsets() -> Dict[str, Any]:
         "get_target_framerate": "0x46418A0",
         "set_vsync_count": "0x46569C0",
         "get_vsync_count": "0x4656970",
+        "get_gs_connection": "0x1144B40",
         "gs_send": "0x12BDEA0",
     }
 
@@ -664,6 +993,13 @@ def load_santa_config() -> Dict[str, Any]:
                     cfg["per_account_reset_level"] = {}
                 if not isinstance(cfg.get("stat_ratio"), dict):
                     cfg["stat_ratio"] = dict(DEFAULT_CONFIG["stat_ratio"])
+                cfg["party_groups"] = normalize_party_groups(
+                    cfg.get("party_groups"),
+                    default_santa_x=int(cfg.get("santa_dest_x", 205)),
+                    default_santa_y=int(cfg.get("santa_dest_y", 25)),
+                    default_lor_x=int(cfg.get("lorencia_x", 70)),
+                    default_lor_y=int(cfg.get("lorencia_y", 147)),
+                )
         except Exception:
             pass
     return cfg
@@ -758,7 +1094,26 @@ try {
 var nativeDataGetInst = new NativeFunction(base.add(off("data_get_instance", "0xD1C180")), "pointer", ["pointer"]);
 var nativeDecodeObscuredInt = new NativeFunction(base.add(parseInt(EXTRA.decode_obscured_int, 16)), "int", ["pointer", "pointer"]);
 var nativeGetResetLevel = new NativeFunction(base.add(parseInt(EXTRA.get_reset_level, 16)), "int", ["pointer", "int", "pointer"]);
-var nativeLeaveSantaD00A = new NativeFunction(base.add(parseInt(EXTRA.leave_santa_d00a, 16)), "void", ["pointer"]);
+var nativeGetGsConnection = null;
+try {
+    var gscOff = off("get_gs_connection", "0x1144B40");
+    if (gscOff > 0) nativeGetGsConnection = new NativeFunction(base.add(gscOff), "pointer", ["pointer"]);
+} catch (eGSC0) {}
+
+function isGsDisconnected(game) {
+    try {
+        if (nativeGetGsConnection) {
+            var gs = nativeGetGsConnection(ptr(0));
+            if (!gs || gs.isNull()) return true;
+            var isTimeout = false;
+            var isShutdown = false;
+            try { isTimeout = gs.add(0xB4).readU8() !== 0; } catch (eT1) {}
+            try { isShutdown = gs.add(0xCC).readU8() !== 0; } catch (eS1) {}
+            if (isTimeout || isShutdown) return true;
+        }
+    } catch (eGS) {}
+    return false;
+}
 
 var coordBuf = Memory.alloc(64);
 var obscuredTmp = Memory.alloc(16);
@@ -1111,6 +1466,24 @@ function snapshot() {
         var dlgs = readOpenDialogs(game).map(function(d) {
             return { ptr: d.ptrStr, title: d.title, msg: d.msg };
         });
+        var disconnected = isGsDisconnected(game);
+        if (!disconnected && dlgs.length > 0) {
+            for (var di0 = 0; di0 < dlgs.length; di0++) {
+                var dlow = (dlgs[di0].title + " " + dlgs[di0].msg).toLowerCase();
+                if (
+                    dlow.indexOf("không có kết nối") !== -1 ||
+                    dlow.indexOf("khong co ket noi") !== -1 ||
+                    dlow.indexOf("đang kết nối lại") !== -1 ||
+                    dlow.indexOf("disconnect") !== -1 ||
+                    dlow.indexOf("reconnect") !== -1 ||
+                    dlow.indexOf("no connection") !== -1 ||
+                    dlow.indexOf("desconectado") !== -1
+                ) {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
 
         return {
             ok: true,
@@ -1126,6 +1499,7 @@ function snapshot() {
             y: pInfo.y,
             helperActive: helperActive,
             autoMoveWorking: autoMoveWorking,
+            disconnected: disconnected,
             party: partyInfo,
             starCount: starCount,
             snowman: snowman,
@@ -1251,15 +1625,23 @@ function dispatchHelper(game, player, startFlag) {
 }
 
 // ── Unity MainThread Command Queue (via Game.Update) ──────────────────────────
+// Nhịp chống flood chuẩn theo ChatFrame (client gốc chặn < 1.0s) & GameServer anti-flood
+var CHAT_PACE_MS = 1150;
+var HELPER_PACKET_COOLDOWN_MS = 1800;
+var NPC_TALK_COOLDOWN_MS = 1200;
+var PARTY_INVITE_COOLDOWN_MS = 2500;
+
 var mainThreadInstalled = false;
 var pendingChatQueue = [];
 var lastChatDispatchMs = 0;
+var lastHelperPacketMs = 0;
+var lastNpcTalkMs = 0;
+var lastPartyInviteMs = 0;
 var pendingMoveTarget = null;
 var pendingStopMove = false;
 var pendingHelperAction = null; // null | "start" | "stop"
 var pendingSnowmanTalk = null;
 var pendingConfirmDialog = false;
-var pendingLeaveSanta = false;
 var confirmedDialogTimes = {};
 var pendingPartyInviteName = null;
 var autoPartyAcceptEnabled = false;
@@ -1288,7 +1670,6 @@ function installMainThreadHook() {
                     pendingChatQueue.length > 0 ||
                     pendingMoveTarget !== null ||
                     pendingSnowmanTalk !== null ||
-                    pendingLeaveSanta ||
                     pendingConfirmDialog ||
                     pendingPartyInviteName !== null ||
                     pendingFpsRequest !== null ||
@@ -1347,7 +1728,7 @@ function installMainThreadHook() {
 
                 if (!needPtScan && !pendingStopMove && pendingHelperAction === null &&
                     pendingChatQueue.length === 0 && pendingMoveTarget === null &&
-                    pendingSnowmanTalk === null && !pendingLeaveSanta &&
+                    pendingSnowmanTalk === null &&
                     !pendingConfirmDialog && pendingPartyInviteName === null) {
                     return;
                 }
@@ -1356,26 +1737,40 @@ function installMainThreadHook() {
                 if (!game || game.isNull()) return;
                 var player = game.add(0x208).readPointer();
 
+                // Nếu kết nối GameServer đang ngắt/timeout -> xóa hàng đợi mạng để không xả gói vào socket chết
+                if (isGsDisconnected(game)) {
+                    pendingChatQueue = [];
+                    pendingHelperAction = null;
+                    pendingMoveTarget = null;
+                    pendingSnowmanTalk = null;
+                    pendingConfirmDialog = false;
+                    pendingPartyInviteName = null;
+                    return;
+                }
+
                 // 1) Stop movement first if requested
                 if (pendingStopMove) {
                     pendingStopMove = false;
                     try { dispatchStopMove(player); } catch (eSM) {}
                 }
 
-                // 2) MuHelper Start / Stop
+                // 2) MuHelper Start / Stop (bảo vệ chống spam C1:BF:51 tối thiểu >= 1800ms)
                 if (pendingHelperAction !== null) {
                     var hAct = pendingHelperAction;
                     pendingHelperAction = null;
-                    try {
-                        var okH = dispatchHelper(game, player, hAct === "start");
-                        send({ ev: "mt_helper", action: hAct, ok: okH });
-                    } catch (eH) {
-                        send({ ev: "mt_helper", action: hAct, ok: false, err: eH.toString() });
+                    if (nowMs - lastHelperPacketMs >= HELPER_PACKET_COOLDOWN_MS) {
+                        lastHelperPacketMs = nowMs;
+                        try {
+                            var okH = dispatchHelper(game, player, hAct === "start");
+                            send({ ev: "mt_helper", action: hAct, ok: okH });
+                        } catch (eH) {
+                            send({ ev: "mt_helper", action: hAct, ok: false, err: eH.toString() });
+                        }
                     }
                 }
 
-                // 3) Chat command queue (paced at >= 220ms so /f /a /v /e /c never drop)
-                if (pendingChatQueue.length > 0 && (nowMs - lastChatDispatchMs >= 220)) {
+                // 3) Chat command queue (giãn cách >= 1150ms > ngưỡng 1.0s gốc của ChatFrame để tránh flood DC)
+                if (pendingChatQueue.length > 0 && (nowMs - lastChatDispatchMs >= CHAT_PACE_MS)) {
                     var cmd = pendingChatQueue.shift();
                     lastChatDispatchMs = nowMs;
                     try {
@@ -1387,7 +1782,7 @@ function installMainThreadHook() {
                                 if (gui && !gui.isNull()) {
                                     var cf = gui.add(off("ui_chat_frame", "0x50")).readPointer();
                                     if (cf && !cf.isNull()) {
-                                        nativeChatFrameSend(cf, str, 1, ptr(0));
+                                        nativeChatFrameSend(cf, str, 0, ptr(0));
                                         sent = true;
                                     }
                                 }
@@ -1414,55 +1809,65 @@ function installMainThreadHook() {
                     }
                 }
 
-                // 5) Talk to Snowman (467) with silent-abort fallback to direct C3:30
+                // 5) Talk to Snowman (467) — CHỈ cho phép trong Event Square (Map 40/65) và có cooldown chống spam C3:30
                 if (pendingSnowmanTalk !== null) {
                     var talkReq = pendingSnowmanTalk;
                     pendingSnowmanTalk = null;
                     try {
-                        var npcMgr = game.add(0x120).readPointer();
-                        var sn = findSnowmanInViewport(game, player);
-                        var targetPtr = sn ? ptr(sn.ptr) : (talkReq.ptr ? ptr(talkReq.ptr) : ptr(0));
-                        if (targetPtr && !targetPtr.isNull()) {
-                            var okTalk = false;
-                            if (npcMgr && !npcMgr.isNull()) {
-                                try { npcMgr.add(0x20).writeFloat(0.0); } catch (eT) {}
-                                nativeNpcTalk(npcMgr, targetPtr, ptr(0));
-                                var afterTalk = 0.0;
-                                try { afterTalk = npcMgr.add(0x20).readFloat(); } catch (eAT) {}
-                                okTalk = (afterTalk > 0.0);
+                        var curMidTalk = -1;
+                        try {
+                            var wTalk = game.add(off("game_world", "0x200")).readPointer();
+                            if (wTalk && !wTalk.isNull()) curMidTalk = wTalk.add(off("world_scene_index", "0x20")).readS32();
+                        } catch (eWT) {}
+                        if ((curMidTalk === 40 || curMidTalk === 65) && (nowMs - lastNpcTalkMs >= NPC_TALK_COOLDOWN_MS)) {
+                            var npcMgr = game.add(0x120).readPointer();
+                            var sn = findSnowmanInViewport(game, player);
+                            var targetPtr = sn ? ptr(sn.ptr) : (talkReq.ptr ? ptr(talkReq.ptr) : ptr(0));
+                            if (targetPtr && !targetPtr.isNull()) {
+                                lastNpcTalkMs = nowMs;
+                                var okTalk = false;
+                                if (npcMgr && !npcMgr.isNull()) {
+                                    try { npcMgr.add(0x20).writeFloat(0.0); } catch (eT) {}
+                                    nativeNpcTalk(npcMgr, targetPtr, ptr(0));
+                                    var afterTalk = 0.0;
+                                    try { afterTalk = npcMgr.add(0x20).readFloat(); } catch (eAT) {}
+                                    okTalk = (afterTalk > 0.0);
+                                }
+                                if (!okTalk) {
+                                    nativeNpcSendTalk(targetPtr, ptr(0));
+                                    okTalk = true;
+                                }
+                                send({ ev: "mt_talk", ok: okTalk, snowman: sn || { ptr: targetPtr.toString(), cls: SNOWMAN_CLS } });
+                            } else {
+                                send({ ev: "mt_talk", ok: false, err: "snowman_not_found" });
                             }
-                            if (!okTalk) {
-                                nativeNpcSendTalk(targetPtr, ptr(0));
-                                okTalk = true;
-                            }
-                            send({ ev: "mt_talk", ok: okTalk, snowman: sn || { ptr: targetPtr.toString(), cls: SNOWMAN_CLS } });
-                        } else {
-                            send({ ev: "mt_talk", ok: false, err: "snowman_not_found" });
                         }
                     } catch (eTalk) {
                         send({ ev: "mt_talk", ok: false, err: eTalk.toString() });
                     }
                 }
 
-                // 6) Explicit fallback Leave Santa (C1:D0:0A) when leaving Map 62 for Reset
-                if (pendingLeaveSanta) {
-                    pendingLeaveSanta = false;
-                    try {
-                        nativeLeaveSantaD00A(ptr(0));
-                        send({ ev: "mt_leave_santa", ok: true });
-                    } catch (eLS) {
-                        send({ ev: "mt_leave_santa", ok: false, err: eLS.toString() });
-                    }
-                }
-
-                // 7) Auto-confirm YES on MDialog (never confirm "leave santa")
+                // 6) Auto-confirm YES on MDialog (chặn hộp thoại leave/disconnect/guild/party)
                 if (pendingConfirmDialog) {
                     pendingConfirmDialog = false;
                     var dlgs = readOpenDialogs(game);
                     for (var di = 0; di < dlgs.length; di++) {
                         var d = dlgs[di];
                         var low = (d.title + " " + d.msg).toLowerCase();
-                        if (low.indexOf("leave") !== -1 || low.indexOf("quit") !== -1 || low.indexOf("sair") !== -1 || low.indexOf("rời") !== -1 || low.indexOf("guild") !== -1 || low.indexOf("party") !== -1) {
+                        if (
+                            low.indexOf("leave") !== -1 ||
+                            low.indexOf("quit") !== -1 ||
+                            low.indexOf("sair") !== -1 ||
+                            low.indexOf("rời") !== -1 ||
+                            low.indexOf("thoát") !== -1 ||
+                            low.indexOf("thoat") !== -1 ||
+                            low.indexOf("kết nối") !== -1 ||
+                            low.indexOf("ket noi") !== -1 ||
+                            low.indexOf("connect") !== -1 ||
+                            low.indexOf("conex") !== -1 ||
+                            low.indexOf("guild") !== -1 ||
+                            low.indexOf("party") !== -1
+                        ) {
                             continue;
                         }
                         if (confirmedDialogTimes[d.ptrStr] && (nowMs - confirmedDialogTimes[d.ptrStr] < 4000)) {
@@ -1478,20 +1883,25 @@ function installMainThreadHook() {
                     }
                 }
 
-                // 8) Auto Party: send invite (C1:40) by target character name in viewport
+                // 7) Auto Party: send invite (C1:40) với kiểm tra trạng thái PT thật & cooldown >= 2500ms
                 if (pendingPartyInviteName !== null) {
                     var targetNm = pendingPartyInviteName;
                     pendingPartyInviteName = null;
                     try {
                         if (!nativePartyInviteByKey) {
                             send({ ev: "mt_party_invite", target: targetNm, ok: false, err: "no_party_offset" });
-                        } else {
-                            var pKey = findPlayerKeyInViewport(game, player, targetNm);
-                            if (pKey < 0) {
-                                send({ ev: "mt_party_invite", target: targetNm, ok: false, err: "not_in_viewport" });
-                            } else {
-                                nativePartyInviteByKey(pKey, ptr(0));
-                                send({ ev: "mt_party_invite", target: targetNm, key: pKey, ok: true });
+                        } else if (nowMs - lastPartyInviteMs >= PARTY_INVITE_COOLDOWN_MS) {
+                            var pSelf = readPartyInfo(player);
+                            var canInvite = (!pSelf.inParty) || (pSelf.isLeader && pSelf.memberCount < 5);
+                            if (canInvite) {
+                                var pKey = findPlayerKeyInViewport(game, player, targetNm);
+                                if (pKey <= 0) {
+                                    send({ ev: "mt_party_invite", target: targetNm, ok: false, err: "not_in_viewport" });
+                                } else {
+                                    lastPartyInviteMs = nowMs;
+                                    nativePartyInviteByKey(pKey, ptr(0));
+                                    send({ ev: "mt_party_invite", target: targetNm, key: pKey, ok: true });
+                                }
                             }
                         }
                     } catch (ePI) {
@@ -1614,11 +2024,23 @@ function setSniffer(active) {
 rpc.exports = {
     snapshot: snapshot,
     enableMainThread: installMainThreadHook,
-    queueChat: function(cmd) { installMainThreadHook(); pendingChatQueue.push(String(cmd)); return true; },
+    queueChat: function(cmd) {
+        installMainThreadHook();
+        var s = String(cmd || "").trim();
+        if (!s || pendingChatQueue.length >= 8) return false;
+        if (pendingChatQueue.length > 0 && pendingChatQueue[pendingChatQueue.length - 1] === s) return true;
+        pendingChatQueue.push(s);
+        return true;
+    },
     queueChats: function(cmds) {
         installMainThreadHook();
         if (Array.isArray(cmds)) {
-            for (var i = 0; i < cmds.length; i++) pendingChatQueue.push(String(cmds[i]));
+            for (var i = 0; i < cmds.length && pendingChatQueue.length < 8; i++) {
+                var s = String(cmds[i] || "").trim();
+                if (!s) continue;
+                if (pendingChatQueue.length > 0 && pendingChatQueue[pendingChatQueue.length - 1] === s) continue;
+                pendingChatQueue.push(s);
+            }
         }
         return true;
     },
@@ -1627,7 +2049,6 @@ rpc.exports = {
     queueHelper: function(startFlag) { installMainThreadHook(); pendingHelperAction = startFlag ? "start" : "stop"; return true; },
     queueTalkSnowman: function(ptrStr) { installMainThreadHook(); pendingSnowmanTalk = { ptr: ptrStr || "" }; return true; },
     queueConfirmDialog: function() { installMainThreadHook(); pendingConfirmDialog = true; return true; },
-    queueLeaveSanta: function() { installMainThreadHook(); pendingLeaveSanta = true; return true; },
     queuePartyInvite: function(targetName) {
         installMainThreadHook();
         pendingPartyInviteName = String(targetName || "").trim();
@@ -1690,14 +2111,31 @@ rpc.exports = {
 class AccountDestDialog(QDialog):
     """Hộp thoại đặt tọa độ điểm đến riêng trong Map Santa (62) cho từng nhân vật."""
 
-    def __init__(self, char_name: str, cur_x: int, cur_y: int, has_custom: bool, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        char_name: str,
+        cur_x: int,
+        cur_y: int,
+        has_custom: bool,
+        party_group: Optional[Dict[str, Any]] = None,
+        parent: Optional[QWidget] = None,
+    ):
         super().__init__(parent)
         self.setWindowTitle(f"Tọa độ đích Map Santa (62) — {char_name}")
-        self.setMinimumWidth(340)
+        self.setMinimumWidth(360)
         lay = QVBoxLayout(self)
         lay.setSpacing(10)
 
-        lbl = QLabel(f"Cấu hình tọa độ di chuyển & giữ vị trí trong Map 62 (Santa Town) cho nhân vật <b>{char_name}</b>:")
+        extra = ""
+        if party_group is not None:
+            extra = (
+                f"<br><span style='color:{party_group.get('color', '#38bdf8')}'>"
+                f"Đang thuộc nhóm <b>{party_group.get('name')}</b> — tọa độ Party: "
+                f"({party_group.get('santa_x')}, {party_group.get('santa_y')}).</span>"
+            )
+        lbl = QLabel(
+            f"Cấu hình tọa độ di chuyển & giữ vị trí riêng trong Map 62 (Santa Town) cho nhân vật <b>{char_name}</b>:{extra}"
+        )
         lbl.setWordWrap(True)
         lay.addWidget(lbl)
 
@@ -1712,7 +2150,14 @@ class AccountDestDialog(QDialog):
         form.addRow("Tọa độ Y (Map 62):", self.spn_y)
         lay.addLayout(form)
 
-        self.chk_reset_default = QCheckBox("Dùng lại tọa độ chung mặc định (xóa tọa độ riêng)")
+        if party_group is not None:
+            reset_txt = (
+                f"Dùng lại tọa độ của {party_group.get('name')} "
+                f"({party_group.get('santa_x')}, {party_group.get('santa_y')}) (xóa tọa độ riêng)"
+            )
+        else:
+            reset_txt = "Dùng lại tọa độ chung mặc định (xóa tọa độ riêng)"
+        self.chk_reset_default = QCheckBox(reset_txt)
         self.chk_reset_default.setVisible(has_custom)
         lay.addWidget(self.chk_reset_default)
 
@@ -1725,6 +2170,324 @@ class AccountDestDialog(QDialog):
         if self.chk_reset_default.isChecked():
             return None
         return (self.spn_x.value(), self.spn_y.value())
+
+
+class PartyGroupDialog(QDialog):
+    """Hộp thoại thêm / sửa một nhóm Party độc lập với tọa độ Santa (62), bãi Lorencia (0) và danh sách thành viên riêng."""
+
+    def __init__(
+        self,
+        group: Optional[Dict[str, Any]],
+        all_groups: List[Dict[str, Any]],
+        live_clients: Dict[int, Dict[str, Any]],
+        default_santa_x: int,
+        default_santa_y: int,
+        default_lor_x: int,
+        default_lor_y: int,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._is_edit = group is not None
+        self._group_id = str(group.get("id", "")) if group else ""
+        self._live_clients = dict(live_clients)
+        self._selected_color = str(
+            (group or {}).get("color") or PARTY_GROUP_COLORS[len(all_groups) % len(PARTY_GROUP_COLORS)]
+        )
+        self._initial_leader = str((group or {}).get("leader", "") or "").strip()
+
+        self.setWindowTitle(
+            f"Chỉnh sửa nhóm Party — {group.get('name')}" if self._is_edit else "Tạo nhóm Party mới"
+        )
+        self.setMinimumWidth(520)
+        self.setMinimumHeight(560)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        hint = QLabel(
+            "Mỗi nhóm Party chạy theo <b>tọa độ Map Santa (62) riêng</b> và <b>cô lập Auto PT hoàn toàn</b> "
+            "(chỉ mời & nhận PT thành viên trong cùng nhóm, tối đa 5 acc/nhóm)."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lay.addWidget(hint)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        # Tên nhóm
+        self.edt_name = QLineEdit(str((group or {}).get("name") or f"Party {len(all_groups) + 1}"))
+        self.edt_name.setPlaceholderText("Ví dụ: Party 1 - Góc trên phải")
+        form.addRow("Tên nhóm Party:", self.edt_name)
+
+        # Màu nhận diện
+        color_row = QHBoxLayout()
+        color_row.setSpacing(6)
+        self._color_btns: List[Tuple[str, QPushButton]] = []
+        for hex_col in PARTY_GROUP_COLORS:
+            b = QPushButton()
+            b.setFixedSize(24, 22)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda checked=False, c=hex_col: self._set_color(c))
+            self._color_btns.append((hex_col, b))
+            color_row.addWidget(b)
+        color_row.addStretch(1)
+        form.addRow("Màu nhận diện:", color_row)
+
+        # Tọa độ Map Santa (62)
+        santa_row = QHBoxLayout()
+        santa_row.setSpacing(6)
+        self.spn_sx = QSpinBox()
+        self.spn_sx.setRange(0, 255)
+        self.spn_sx.setValue(_clamp_coord((group or {}).get("santa_x", default_santa_x), default_santa_x))
+        self.spn_sx.setFixedWidth(66)
+        self.spn_sy = QSpinBox()
+        self.spn_sy.setRange(0, 255)
+        self.spn_sy.setValue(_clamp_coord((group or {}).get("santa_y", default_santa_y), default_santa_y))
+        self.spn_sy.setFixedWidth(66)
+
+        self.cmb_grab_src = QComboBox()
+        self.cmb_grab_src.setMinimumWidth(160)
+        for pid, c in sorted(self._live_clients.items()):
+            if c.get("ok") and c.get("player"):
+                nm = str(c["player"]).strip()
+                mid = int(c.get("mapId", -1))
+                cx, cy = int(c.get("x", -1)), int(c.get("y", -1))
+                self.cmb_grab_src.addItem(f"{nm} [Map {mid} ({cx},{cy})]", (cx, cy))
+        self.btn_grab_santa = QPushButton("Lấy tọa độ")
+        self.btn_grab_santa.setEnabled(self.cmb_grab_src.count() > 0)
+        self.btn_grab_santa.clicked.connect(self._grab_santa_coord)
+
+        santa_row.addWidget(QLabel("X:"))
+        santa_row.addWidget(self.spn_sx)
+        santa_row.addWidget(QLabel("Y:"))
+        santa_row.addWidget(self.spn_sy)
+        santa_row.addWidget(self.cmb_grab_src, 1)
+        santa_row.addWidget(self.btn_grab_santa)
+        form.addRow("Tọa độ Santa (62):", santa_row)
+
+        # Bãi Lorencia riêng (tùy chọn)
+        lor_row = QHBoxLayout()
+        lor_row.setSpacing(6)
+        self.chk_custom_lor = QCheckBox("Dùng bãi Lorencia riêng:")
+        self.chk_custom_lor.setChecked(bool((group or {}).get("use_custom_lor", False)))
+        self.spn_lx = QSpinBox()
+        self.spn_lx.setRange(0, 255)
+        self.spn_lx.setValue(_clamp_coord((group or {}).get("lor_x", default_lor_x), default_lor_x))
+        self.spn_lx.setFixedWidth(66)
+        self.spn_ly = QSpinBox()
+        self.spn_ly.setRange(0, 255)
+        self.spn_ly.setValue(_clamp_coord((group or {}).get("lor_y", default_lor_y), default_lor_y))
+        self.spn_ly.setFixedWidth(66)
+        self.btn_grab_lor = QPushButton("Lấy từ Acc trên")
+        self.btn_grab_lor.setEnabled(self.cmb_grab_src.count() > 0)
+        self.btn_grab_lor.clicked.connect(self._grab_lor_coord)
+
+        lor_row.addWidget(self.chk_custom_lor)
+        lor_row.addWidget(QLabel("X:"))
+        lor_row.addWidget(self.spn_lx)
+        lor_row.addWidget(QLabel("Y:"))
+        lor_row.addWidget(self.spn_ly)
+        lor_row.addWidget(self.btn_grab_lor)
+        lor_row.addStretch(1)
+        form.addRow("Bãi Lorencia (0):", lor_row)
+
+        # Chủ PT ưu tiên
+        self.cmb_leader = QComboBox()
+        form.addRow("Chủ PT ưu tiên:", self.cmb_leader)
+        lay.addLayout(form)
+
+        # Danh sách thành viên (tick chọn tối đa 5)
+        mem_hdr = QHBoxLayout()
+        lbl_m = QLabel("Chọn thành viên Party (tối đa 5 acc):")
+        lbl_m.setStyleSheet("font-weight: 700; color: #e2e8f0;")
+        self.lbl_count = QLabel("Đã chọn: 0/5")
+        self.lbl_count.setStyleSheet("font-weight: 700; color: #38bdf8;")
+        mem_hdr.addWidget(lbl_m)
+        mem_hdr.addStretch(1)
+        mem_hdr.addWidget(self.lbl_count)
+        lay.addLayout(mem_hdr)
+
+        self.lst_members = QListWidget()
+        self.lst_members.setStyleSheet(
+            "QListWidget { background-color: #0b1220; border: 1px solid #243149; border-radius: 6px; padding: 4px; }"
+            "QListWidget::item { padding: 4px 6px; }"
+        )
+        lay.addWidget(self.lst_members, 1)
+
+        # Thêm tên nhân vật thủ công (khi acc chưa bật)
+        add_row = QHBoxLayout()
+        add_row.setSpacing(6)
+        self.edt_manual_char = QLineEdit()
+        self.edt_manual_char.setPlaceholderText("Nhập tên nhân vật khác (nếu acc chưa mở game)...")
+        self.btn_add_manual = QPushButton("+ Thêm tên")
+        self.btn_add_manual.clicked.connect(self._on_add_manual_char)
+        add_row.addWidget(self.edt_manual_char, 1)
+        add_row.addWidget(self.btn_add_manual)
+        lay.addLayout(add_row)
+
+        self.chk_clear_per_acc = QCheckBox("Xóa tọa độ riêng cũ của thành viên để dùng tọa độ Party này")
+        self.chk_clear_per_acc.setChecked(True)
+        lay.addWidget(self.chk_clear_per_acc)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(self._on_accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+        # Map nhân vật -> nhóm hiện tại khác (để hiển thị cảnh báo chuyển nhóm)
+        other_owner: Dict[str, str] = {}
+        for g in all_groups:
+            if self._group_id and g.get("id") == self._group_id:
+                continue
+            for m in g.get("members") or []:
+                other_owner[str(m).strip().lower()] = str(g.get("name", ""))
+
+        cur_members = [str(m).strip() for m in ((group or {}).get("members") or []) if str(m).strip()]
+        cur_low = {m.lower() for m in cur_members}
+        added_low: set = set()
+
+        # 1) Các acc đang online
+        for pid, c in sorted(self._live_clients.items()):
+            if not c.get("ok") or not c.get("player"):
+                continue
+            nm = str(c["player"]).strip()
+            low = nm.lower()
+            if not nm or low in added_low:
+                continue
+            added_low.add(low)
+            mid = int(c.get("mapId", -1))
+            cx, cy = int(c.get("x", -1)), int(c.get("y", -1))
+            owner_txt = f"  • đang ở: {other_owner[low]}" if low in other_owner else ""
+            label = f"{nm}   [Map {mid} ({cx},{cy})]{owner_txt}"
+            self._append_member_item(nm, label, checked=(low in cur_low))
+
+        # 2) Các thành viên đã lưu trong nhóm này nhưng hiện chưa mở game
+        for nm in cur_members:
+            low = nm.lower()
+            if low in added_low:
+                continue
+            added_low.add(low)
+            self._append_member_item(nm, f"{nm}   [offline / chưa mở]", checked=True)
+
+        self._set_color(self._selected_color)
+        self.chk_custom_lor.toggled.connect(self._sync_lor_enabled)
+        self._sync_lor_enabled()
+        self.lst_members.itemChanged.connect(lambda _: self._refresh_member_summary())
+        self._refresh_member_summary()
+
+    def _append_member_item(self, char_name: str, label: str, checked: bool) -> None:
+        it = QListWidgetItem(label)
+        it.setData(Qt.UserRole, char_name)
+        it.setFlags(it.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        it.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        self.lst_members.addItem(it)
+
+    def _set_color(self, hex_col: str) -> None:
+        self._selected_color = hex_col
+        for col, btn in self._color_btns:
+            border = "2px solid #f8fafc" if col == hex_col else "1px solid #334155"
+            btn.setStyleSheet(f"background-color: {col}; border: {border}; border-radius: 4px;")
+
+    def _sync_lor_enabled(self) -> None:
+        on = self.chk_custom_lor.isChecked()
+        self.spn_lx.setEnabled(on)
+        self.spn_ly.setEnabled(on)
+        self.btn_grab_lor.setEnabled(on and self.cmb_grab_src.count() > 0)
+
+    def _grab_santa_coord(self) -> None:
+        data = self.cmb_grab_src.currentData()
+        if isinstance(data, tuple) and len(data) == 2 and data[0] >= 0 and data[1] >= 0:
+            self.spn_sx.setValue(_clamp_coord(data[0], 205))
+            self.spn_sy.setValue(_clamp_coord(data[1], 25))
+
+    def _grab_lor_coord(self) -> None:
+        data = self.cmb_grab_src.currentData()
+        if isinstance(data, tuple) and len(data) == 2 and data[0] >= 0 and data[1] >= 0:
+            self.spn_lx.setValue(_clamp_coord(data[0], 70))
+            self.spn_ly.setValue(_clamp_coord(data[1], 147))
+
+    def _on_add_manual_char(self) -> None:
+        nm = self.edt_manual_char.text().strip()
+        if not nm:
+            return
+        low = nm.lower()
+        for i in range(self.lst_members.count()):
+            it = self.lst_members.item(i)
+            if str(it.data(Qt.UserRole) or "").strip().lower() == low:
+                it.setCheckState(Qt.Checked)
+                self.edt_manual_char.clear()
+                return
+        self._append_member_item(nm, f"{nm}   [thêm thủ công]", checked=True)
+        self.edt_manual_char.clear()
+        self._refresh_member_summary()
+
+    def _checked_members(self) -> List[str]:
+        out: List[str] = []
+        for i in range(self.lst_members.count()):
+            it = self.lst_members.item(i)
+            if it and it.checkState() == Qt.Checked:
+                nm = str(it.data(Qt.UserRole) or "").strip()
+                if nm:
+                    out.append(nm)
+        return out
+
+    def _refresh_member_summary(self) -> None:
+        members = self._checked_members()
+        cnt = len(members)
+        if cnt > 5:
+            self.lbl_count.setText(f"Đã chọn: {cnt}/5 (quá 5 acc — MU chỉ cho tối đa 5 người/PT!)")
+            self.lbl_count.setStyleSheet("font-weight: 700; color: #f87171;")
+        elif cnt >= 2:
+            self.lbl_count.setText(f"Đã chọn: {cnt}/5 thành viên")
+            self.lbl_count.setStyleSheet("font-weight: 700; color: #4ade80;")
+        else:
+            self.lbl_count.setText(f"Đã chọn: {cnt}/5 thành viên")
+            self.lbl_count.setStyleSheet("font-weight: 700; color: #38bdf8;")
+
+        cur_lead = str(self.cmb_leader.currentData() or self._initial_leader or "").strip()
+        self.cmb_leader.blockSignals(True)
+        self.cmb_leader.clear()
+        self.cmb_leader.addItem("Tự động trong nhóm (PID nhỏ nhất / PT đang mở)", "")
+        for nm in members:
+            self.cmb_leader.addItem(nm, nm)
+        idx = self.cmb_leader.findData(cur_lead)
+        self.cmb_leader.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cmb_leader.blockSignals(False)
+
+    def _on_accept(self) -> None:
+        if not self.edt_name.text().strip():
+            QMessageBox.warning(self, "Thiếu tên", "Vui lòng nhập tên cho nhóm Party.")
+            return
+        members = self._checked_members()
+        if len(members) > 5:
+            ans = QMessageBox.question(
+                self,
+                "Quá 5 thành viên",
+                f"Nhóm đang chọn {len(members)} thành viên trong khi 1 Party MU chỉ tối đa 5 người.\n"
+                "Bạn có chắc vẫn muốn lưu nhóm này không?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+        self.accept()
+
+    def result_group(self) -> Dict[str, Any]:
+        return {
+            "id": self._group_id or f"pt_{int(time.time() * 1000) % 1000000}",
+            "name": self.edt_name.text().strip(),
+            "leader": str(self.cmb_leader.currentData() or "").strip(),
+            "santa_x": int(self.spn_sx.value()),
+            "santa_y": int(self.spn_sy.value()),
+            "use_custom_lor": bool(self.chk_custom_lor.isChecked()),
+            "lor_x": int(self.spn_lx.value()),
+            "lor_y": int(self.spn_ly.value()),
+            "members": self._checked_members(),
+            "color": self._selected_color,
+        }
+
+    def should_clear_per_acc_dest(self) -> bool:
+        return bool(self.chk_clear_per_acc.isChecked())
 
 
 class AccountResetLevelDialog(QDialog):
@@ -2052,7 +2815,9 @@ class SnowmanManager(QObject):
             accounts = [
                 dict(s)
                 for p, s in self._live_snapshots.items()
-                if p in active_pids and (now - float(s.get("_ts", 0.0))) <= 6.0
+                if p in active_pids
+                and not s.get("disconnected")
+                and (now - float(s.get("_ts", 0.0))) <= 6.0
             ]
             busy_leaders = {p for p, ts in self._last_leader_invite_ts.items() if now - ts < 2.5}
             busy_targets = {p for p, ts in self._last_target_invite_ts.items() if now - ts < 6.0}
@@ -2067,6 +2832,7 @@ class SnowmanManager(QObject):
             max_dist=float(opts.get("auto_pt_max_dist", 16)),
             busy_leader_pids=busy_leaders,
             busy_target_pids=busy_targets,
+            party_groups=opts.get("party_groups"),
         )
         if not actions:
             return
@@ -2077,6 +2843,7 @@ class SnowmanManager(QObject):
             l_name = str(act["leader_name"])
             t_name = str(act["target_name"])
             mid = int(act["map_id"])
+            grp_tag = f"[{act['group_name']}] " if act.get("group_name") else ""
             l_pair = sessions_copy.get(l_pid)
             t_pair = sessions_copy.get(t_pid)
             if not l_pair or not t_pair:
@@ -2091,7 +2858,7 @@ class SnowmanManager(QObject):
             try:
                 l_pair[1].exports_sync.queue_party_invite(t_name)
                 self._emit_log(
-                    f"[AutoPT Map {mid}] {l_name} (PID {l_pid}) → mời PT {t_name} (PID {t_pid})",
+                    f"[AutoPT Map {mid}] {grp_tag}{l_name} (PID {l_pid}) → mời PT {t_name} (PID {t_pid})",
                     "info",
                 )
             except Exception as e:
@@ -2126,6 +2893,7 @@ class SnowmanManager(QObject):
             only_own = bool(opts.get("auto_pt_only_own", True))
             max_dist = float(opts.get("auto_pt_max_dist", 16))
             managed_names = list(opts.get("managed_names") or [])
+            party_groups = list(opts.get("party_groups") or [])
 
             scripts: Dict[int, Any] = {}
             for pid in clean_pids:
@@ -2167,18 +2935,24 @@ class SnowmanManager(QObject):
                     sc = scripts.get(pid)
                     if sc is not None:
                         elig = is_map_eligible_for_auto_pt(mid, scope)
-                        self._sync_party_accept_for_pid(pid, sc, elig, names_in_sync, only_own)
+                        allowed_for_pid = resolve_allowed_party_names(
+                            str(snap.get("player", "") or ""),
+                            names_in_sync,
+                            party_groups,
+                        )
+                        self._sync_party_accept_for_pid(pid, sc, elig, allowed_for_pid, only_own)
 
                 actions = plan_party_invites(
                     snaps,
                     scope=scope,
                     preferred_leader=preferred_leader,
                     max_dist=max_dist,
+                    party_groups=party_groups,
                 )
                 if not actions:
                     if round_idx == 0:
                         self._emit_log(
-                            "[AutoPT] Không có cặp tài khoản nào cần mời PT (đã cùng PT, khác map, chưa ở map hợp lệ hoặc đứng cách xa nhau).",
+                            "[AutoPT] Không có cặp tài khoản nào cần mời PT (đã cùng PT, khác nhóm/map, chưa ở map hợp lệ hoặc đứng cách xa nhau).",
                             "info",
                         )
                     break
@@ -2188,6 +2962,7 @@ class SnowmanManager(QObject):
                     t_sc = scripts.get(int(act["target_pid"]))
                     if not l_sc or not t_sc:
                         continue
+                    grp_tag = f"[{act['group_name']}] " if act.get("group_name") else ""
                     try:
                         t_sc.exports_sync.mark_expected_party_invite(10000)
                     except Exception:
@@ -2196,7 +2971,7 @@ class SnowmanManager(QObject):
                         l_sc.exports_sync.queue_party_invite(str(act["target_name"]))
                         total_sent += 1
                         self._emit_log(
-                            f"[AutoPT Map {act['map_id']}] {act['leader_name']} → mời PT {act['target_name']}",
+                            f"[AutoPT Map {act['map_id']}] {grp_tag}{act['leader_name']} → mời PT {act['target_name']}",
                             "ok",
                         )
                     except Exception as e:
@@ -2332,11 +3107,13 @@ class SnowmanManager(QObject):
                         if s.get("player")
                     ]
                 managed_names = list(opts.get("managed_names") or []) + live_names
+                party_groups = list(opts.get("party_groups") or [])
                 auto_pt_enabled = bool(opts.get("auto_pt_enabled", True))
                 auto_pt_scope = str(opts.get("auto_pt_scope", "santa_only"))
                 auto_pt_only_own = bool(opts.get("auto_pt_only_own", True))
                 pt_accept_on = auto_pt_enabled and is_map_eligible_for_auto_pt(mid_cur, auto_pt_scope)
-                self._sync_party_accept_for_pid(pid, sc, pt_accept_on, managed_names, auto_pt_only_own)
+                allowed_pt_names = resolve_allowed_party_names(pname, managed_names, party_groups)
+                self._sync_party_accept_for_pid(pid, sc, pt_accept_on, allowed_pt_names, auto_pt_only_own)
                 if auto_pt_enabled:
                     self._maybe_coordinate_auto_party(opts)
                 auto_move_ev = bool(opts.get("auto_move_ev", True))
@@ -2417,6 +3194,12 @@ class SnowmanManager(QObject):
                     last_pos = (px, py)
                     last_pos_change_ts = now
 
+                if snap.get("disconnected"):
+                    self.account_state_changed.emit(pid, "Mất kết nối — chờ game tự kết nối lại...", "danger")
+                    if stop_ev.wait(1.5):
+                        break
+                    continue
+
                 if level <= 0 or mid < 0:
                     self.account_state_changed.emit(pid, "Đang tải bản đồ / nhân vật...", "warn")
                     if stop_ev.wait(0.6):
@@ -2445,8 +3228,16 @@ class SnowmanManager(QObject):
                         self.ram_trimmed.emit()
                 last_level = level
 
+                phase = decide_cycle_phase(
+                    auto_reset_cycle=auto_reset_cycle,
+                    level=level,
+                    eff_reset_level=eff_reset_lv,
+                    return_santa_level=return_santa_lv,
+                )
+
                 # ── TỰ ĐỘNG CỘNG POINT (/f /a /v /e /c) KHI CÓ ĐIỂM DƯ ────────
-                if auto_add_point and points >= min_add_points and (now - last_add_pt_ts >= 4.0):
+                # Không cộng point khi đang ở pha rời map để Reset (tránh dồn gói chat với /m lorencia)
+                if phase != "need_reset" and auto_add_point and points >= min_add_points and (now - last_add_pt_ts >= 6.0):
                     cls_label, alloc = compute_stat_allocation(points, class_id, stat_mode, stat_ratio)
                     cmds = build_stat_chat_commands(alloc)
                     if cmds:
@@ -2458,13 +3249,6 @@ class SnowmanManager(QObject):
                             "ok",
                         )
 
-                phase = decide_cycle_phase(
-                    auto_reset_cycle=auto_reset_cycle,
-                    level=level,
-                    eff_reset_level=eff_reset_lv,
-                    return_santa_level=return_santa_lv,
-                )
-
                 # ================================================================
                 # PHASE 1: ĐẠT MỐC RESET → RỜI SANTA/EVENT → LORENCIA → /reset
                 # ================================================================
@@ -2473,44 +3257,40 @@ class SnowmanManager(QObject):
                     lor_arrived = False
                     announced_santa_entry = False
 
-                    # Luôn tắt MuHelper trước khi chuyển map hoặc /reset
+                    # Luôn tắt MuHelper trước khi chuyển map hoặc /reset (có cooldown >= 2.0s chống spam BF:51)
                     if helper_active:
-                        sc.exports_sync.queue_helper(False)
-                        sc.exports_sync.queue_stop_move()
+                        if now - last_helper_ts >= 2.0:
+                            last_helper_ts = now
+                            sc.exports_sync.queue_helper(False)
+                            sc.exports_sync.queue_stop_move()
                         self.account_state_changed.emit(
                             pid,
                             f"[AutoRS Lv {level}/{eff_reset_lv}] Đang tắt MuHelper để về Lorencia...",
                             "warn",
                         )
-                        if stop_ev.wait(0.45):
+                        if stop_ev.wait(0.6):
                             break
                         continue
 
                     if mid != LORENCIA_MAP:
-                        if now - last_move_lor_ts >= 4.0:
+                        # Chỉ dùng lệnh /m lorencia hợp lệ với giãn cách an toàn >= 5.0s (tuyệt đối không bắn gói C1:D0:0A)
+                        move_lor_interval = 7.0 if leave_santa_attempts >= 3 else 5.0
+                        if now - last_move_lor_ts >= move_lor_interval:
                             last_move_lor_ts = now
                             sc.exports_sync.queue_stop_move()
-                            if mid == SANTA_TOWN_MAP and leave_santa_attempts >= 2 and (leave_santa_attempts % 2 == 0):
+                            if mid == SANTA_TOWN_MAP:
                                 leave_santa_attempts += 1
-                                self._emit_log(
-                                    f"[{player_label}] [AutoRS] /m lorencia chưa thoát Map 62 → dùng fallback rời làng (C1:D0:0A)...",
-                                    "warn",
-                                )
-                                sc.exports_sync.queue_leave_santa()
-                            else:
-                                if mid == SANTA_TOWN_MAP:
-                                    leave_santa_attempts += 1
-                                self._emit_log(
-                                    f"[{player_label}] [AutoRS Lv {level}/{eff_reset_lv}] Đang ở Map {mid} → gửi /m lorencia để Reset",
-                                    "info",
-                                )
-                                sc.exports_sync.queue_chat("/m lorencia")
+                            self._emit_log(
+                                f"[{player_label}] [AutoRS Lv {level}/{eff_reset_lv}] Đang ở Map {mid} → gửi /m lorencia để Reset",
+                                "info",
+                            )
+                            sc.exports_sync.queue_chat("/m lorencia")
                         self.account_state_changed.emit(
                             pid,
                             f"[AutoRS Lv {level}/{eff_reset_lv}] Đang về Lorencia (/m lorencia)...",
                             "warn",
                         )
-                        if stop_ev.wait(0.7):
+                        if stop_ev.wait(0.8):
                             break
                         continue
 
@@ -2529,7 +3309,7 @@ class SnowmanManager(QObject):
                         f"[AutoRS] Đã gửi /reset tại Lorencia (Lv {level}/{eff_reset_lv})...",
                         "ok",
                     )
-                    if stop_ev.wait(0.7):
+                    if stop_ev.wait(0.8):
                         break
                     continue
 
@@ -2553,9 +3333,14 @@ class SnowmanManager(QObject):
 
                     if mid != LORENCIA_MAP:
                         if helper_active:
-                            sc.exports_sync.queue_helper(False)
-                            sc.exports_sync.queue_stop_move()
-                        if now - last_move_lor_ts >= 4.0:
+                            if now - last_helper_ts >= 2.0:
+                                last_helper_ts = now
+                                sc.exports_sync.queue_helper(False)
+                                sc.exports_sync.queue_stop_move()
+                            if stop_ev.wait(0.6):
+                                break
+                            continue
+                        if now - last_move_lor_ts >= 5.0:
                             last_move_lor_ts = now
                             sc.exports_sync.queue_chat("/m lorencia")
                             self._emit_log(
@@ -2596,7 +3381,12 @@ class SnowmanManager(QObject):
                     else:
                         lor_arrived = False
                         if helper_active:
-                            sc.exports_sync.queue_helper(False)
+                            if now - last_helper_ts >= 2.0:
+                                last_helper_ts = now
+                                sc.exports_sync.queue_helper(False)
+                            if stop_ev.wait(0.55):
+                                break
+                            continue
                         target_changed = (last_lor_target != (lor_x, lor_y))
                         stalled = (now - last_pos_change_ts >= 2.4)
                         need_dispatch = (
@@ -2696,7 +3486,17 @@ class SnowmanManager(QObject):
                     else:
                         santa_arrived = False
                         if helper_active:
-                            sc.exports_sync.queue_helper(False)
+                            if now - last_helper_ts >= 2.0:
+                                last_helper_ts = now
+                                sc.exports_sync.queue_helper(False)
+                            self.account_state_changed.emit(
+                                pid,
+                                f"[Map 62] Đang tắt Helper để kéo về ({dest_x},{dest_y})...",
+                                "info",
+                            )
+                            if stop_ev.wait(0.6):
+                                break
+                            continue
                         target_changed = (last_santa_target != (dest_x, dest_y))
                         stalled = (now - last_pos_change_ts >= 2.4)
                         need_dispatch = (
@@ -2727,12 +3527,14 @@ class SnowmanManager(QObject):
                 santa_arrived = False
                 last_santa_target = None
 
-                # Tắt MuHelper nếu đang bật ở map ngoài trước khi /m ev vào Santa
+                # Tắt MuHelper nếu đang bật ở map ngoài trước khi /m ev vào Santa (có cooldown chống spam BF:51)
                 if helper_active:
-                    sc.exports_sync.queue_helper(False)
-                    sc.exports_sync.queue_stop_move()
+                    if now - last_helper_ts >= 2.0:
+                        last_helper_ts = now
+                        sc.exports_sync.queue_helper(False)
+                        sc.exports_sync.queue_stop_move()
                     self.account_state_changed.emit(pid, "Đang tắt MuHelper để về Event Square...", "info")
-                    if stop_ev.wait(0.45):
+                    if stop_ev.wait(0.6):
                         break
                     continue
 
@@ -2740,7 +3542,23 @@ class SnowmanManager(QObject):
                 if auto_confirm_yes and dialogs:
                     for d in dialogs:
                         low = f"{d.get('title','')} {d.get('msg','')}".lower()
-                        if not any(bad in low for bad in ("leave", "quit", "sair", "rời", "guild", "party")):
+                        if not any(
+                            bad in low
+                            for bad in (
+                                "leave",
+                                "quit",
+                                "sair",
+                                "rời",
+                                "thoát",
+                                "thoat",
+                                "kết nối",
+                                "ket noi",
+                                "connect",
+                                "conex",
+                                "guild",
+                                "party",
+                            )
+                        ):
                             self.account_state_changed.emit(pid, "Đang xác nhận hộp thoại YES...", "info")
                             sc.exports_sync.queue_confirm_dialog()
                             break
@@ -2752,7 +3570,7 @@ class SnowmanManager(QObject):
                         if stop_ev.wait(1.0):
                             break
                         continue
-                    if now - last_move_ev_ts >= 4.0:
+                    if now - last_move_ev_ts >= 5.0:
                         last_move_ev_ts = now
                         sc.exports_sync.queue_stop_move()
                         self.account_state_changed.emit(pid, f"Đang gửi {ev_cmd} về Event Square...", "info")
@@ -2860,17 +3678,24 @@ def make_chip(label: str, value: str, tone: str = "info") -> tuple[QFrame, QLabe
 
 
 class SnowmanSantaWindow(QMainWindow):
+    TAB_OPS = 0
+    TAB_SETTINGS = 1
+    TAB_LOGS = 2
+    LOG_SUB_TEXT = 0
+    LOG_SUB_PKT = 1
+
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"MEGAMU Santa Auto v{APP_VERSION} — Snowman (467) + Auto Reset (Qt6)")
+        self.setWindowTitle(f"MEGAMU Santa Auto v{APP_VERSION} — Multi-Party + Snowman (467) + Auto Reset (Qt6)")
         for ico_cand in (BASE_DIR / "megamu_dashboard_icon.ico", BUNDLE_DIR / "megamu_dashboard_icon.ico"):
             if ico_cand.exists():
                 self.setWindowIcon(QIcon(str(ico_cand)))
                 break
-        self.resize(1400, 860)
+        self.resize(1380, 840)
         self.setMinimumSize(1120, 680)
 
         self.offsets = load_offsets()
+        self._cfg_lock = threading.RLock()
         self.cfg = load_santa_config()
         self.manager = SnowmanManager(self.offsets)
         self._client_rows: Dict[int, Dict[str, Any]] = {}
@@ -2897,342 +3722,148 @@ class SnowmanSantaWindow(QMainWindow):
         main_lay.setContentsMargins(0, 0, 0, 0)
         main_lay.setSpacing(0)
 
-        # ── Header ────────────────────────────────────────────────────────────
+        # ── Header gọn gàng ───────────────────────────────────────────────────
         header = QFrame()
         header.setObjectName("HeaderBar")
         hl = QHBoxLayout(header)
-        hl.setContentsMargins(14, 10, 14, 10)
-        hl.setSpacing(10)
+        hl.setContentsMargins(14, 8, 14, 8)
+        hl.setSpacing(8)
 
         tbox = QVBoxLayout()
-        tbox.setSpacing(2)
-        lbl_t = QLabel(f"MEGAMU SANTA AUTO v{APP_VERSION} — SNOWMAN (467) & AUTO RESET VÒNG LẶP")
-        lbl_t.setStyleSheet("font-size: 14px; font-weight: 800; color: #f8fafc; letter-spacing: 0.4px;")
-        lbl_s = QLabel("Farm Map 62 (Fix tọa độ + MuHelper) → Đủ Lv Reset ra Lorencia (/reset + cộng point) → Cày Lv10 → Quay lại Santa (Snowman 467)")
-        lbl_s.setStyleSheet("font-size: 11px; color: #64748b;")
+        tbox.setSpacing(1)
+        lbl_t = QLabel(f"MEGAMU SANTA AUTO v{APP_VERSION} — MULTI-PARTY")
+        lbl_t.setStyleSheet("font-size: 13px; font-weight: 800; color: #f8fafc; letter-spacing: 0.4px;")
+        lbl_s = QLabel("Nhiều Party chạy tọa độ riêng & cô lập Auto PT • Auto Reset → Cộng Point → Lv10 → Santa")
+        lbl_s.setStyleSheet("font-size: 10.5px; color: #64748b;")
         tbox.addWidget(lbl_t)
         tbox.addWidget(lbl_s)
         hl.addLayout(tbox)
         hl.addStretch(1)
 
-        self.c_total_f, self.c_total = make_chip("Tổng Acc:", "0", "info")
-        self.c_lor_f, self.c_lor = make_chip("Lorencia (0):", "0", "warn")
-        self.c_ev_f, self.c_ev = make_chip("Event Sq:", "0", "info")
-        self.c_santa_f, self.c_santa = make_chip("Santa (62):", "0", "ok")
-        self.c_stars_f, self.c_stars = make_chip("Tổng Sao:", "0", "warn")
-        self.c_pt_f, self.c_pt = make_chip("Trong PT:", "0", "info")
-        self.c_ram_f, self.c_ram = make_chip("RAM Game:", "0 MB", "info")
-        self.c_run_f, self.c_run = make_chip("Đang chạy:", "0", "warn")
-        for c in (self.c_total_f, self.c_lor_f, self.c_ev_f, self.c_santa_f, self.c_stars_f, self.c_pt_f, self.c_ram_f, self.c_run_f):
+        self.c_total_f, self.c_total = make_chip("Acc:", "0", "info")
+        self.c_santa_f, self.c_santa = make_chip("Santa:", "0", "ok")
+        self.c_lor_f, self.c_lor = make_chip("Lor:", "0", "warn")
+        self.c_ev_f, self.c_ev = make_chip("EV:", "0", "info")
+        self.c_stars_f, self.c_stars = make_chip("Sao:", "0", "warn")
+        self.c_pt_f, self.c_pt = make_chip("PT:", "0", "info")
+        self.c_ram_f, self.c_ram = make_chip("RAM:", "0 MB", "info")
+        self.c_run_f, self.c_run = make_chip("Chạy:", "0", "warn")
+        for c in (
+            self.c_total_f,
+            self.c_santa_f,
+            self.c_lor_f,
+            self.c_ev_f,
+            self.c_stars_f,
+            self.c_pt_f,
+            self.c_ram_f,
+            self.c_run_f,
+        ):
             hl.addWidget(c)
         main_lay.addWidget(header)
 
         # ── Body ──────────────────────────────────────────────────────────────
         body = QWidget()
         bl = QVBoxLayout(body)
-        bl.setContentsMargins(12, 8, 12, 8)
+        bl.setContentsMargins(10, 7, 10, 7)
         bl.setSpacing(7)
 
-        # Row 1: Action Toolbar
-        ctrl_bar = QFrame()
-        ctrl_bar.setProperty("surface", "toolbar")
-        cl = QHBoxLayout(ctrl_bar)
-        cl.setContentsMargins(10, 7, 10, 7)
-        cl.setSpacing(8)
+        # Thanh điều hướng chính + Nút thao tác nhanh (CHỈ 1 THANH DUY NHẤT!)
+        top_bar = QFrame()
+        top_bar.setProperty("surface", "toolbar")
+        tl = QHBoxLayout(top_bar)
+        tl.setContentsMargins(8, 6, 8, 6)
+        tl.setSpacing(6)
+
+        self.btn_nav_ops = QPushButton("Điều hành & Nhiều Party (0 PT)")
+        self.btn_nav_settings = QPushButton("Cài đặt Auto")
+        self.btn_nav_logs = QPushButton("Nhật ký & Bắt gói")
+        self._main_tabs = [self.btn_nav_ops, self.btn_nav_settings, self.btn_nav_logs]
+        for i, b in enumerate(self._main_tabs):
+            b.setProperty("navTab", True)
+            b.setCheckable(True)
+            b.clicked.connect(lambda checked=False, idx=i: self._switch_main_tab(idx))
+            tl.addWidget(b)
+
+        tl.addStretch(1)
 
         self.btn_scan = QPushButton("Quét Acc (F5)")
         self.btn_scan.setProperty("tone", "primary")
-        self.btn_sel_all = QPushButton("Chọn tất cả")
-        self.btn_sel_ev = QPushButton("Chọn EV / Santa")
-        self.btn_sel_none = QPushButton("Bỏ chọn")
-        self.btn_sel_none.setProperty("tone", "ghost")
-
-        self.btn_start_selected = QPushButton("CHẠY AUTO SANTA + RESET")
+        self.btn_pt_now = QPushButton("Ghép PT ngay")
+        self.btn_pt_now.setProperty("tone", "purple")
+        self.btn_trim_ram_now = QPushButton("Dọn RAM")
+        self.btn_start_selected = QPushButton("CHẠY AUTO")
         self.btn_start_selected.setProperty("tone", "success")
         self.btn_stop_all = QPushButton("DỪNG TẤT CẢ")
         self.btn_stop_all.setProperty("tone", "danger")
 
-        cl.addWidget(self.btn_scan)
-        cl.addWidget(self.btn_sel_all)
-        cl.addWidget(self.btn_sel_ev)
-        cl.addWidget(self.btn_sel_none)
-        cl.addStretch(1)
-        cl.addWidget(self.btn_start_selected)
-        cl.addWidget(self.btn_stop_all)
-        bl.addWidget(ctrl_bar)
-
-        # Row 2: Event Square & Snowman Options
-        opt_bar = QFrame()
-        opt_bar.setProperty("surface", "utilbar")
-        ol = QHBoxLayout(opt_bar)
-        ol.setContentsMargins(10, 5, 10, 5)
-        ol.setSpacing(10)
-
-        self.chk_auto_ev = QCheckBox("Tự về Event Square")
-        self.cmb_ev_cmd = QComboBox()
-        self.cmb_ev_cmd.addItems(["/m ev  (Map 40 - Thường)", "/m evm (Map 65 - Master)"])
-        self.chk_auto_yes = QCheckBox("Tự bấm YES hộp thoại (chặn 'leave santa')")
-        self.chk_auto_helper_santa = QCheckBox("Tự bật MuHelper khi tới bãi Map 62")
-        self.chk_auto_helper_santa.setStyleSheet("color: #38bdf8; font-weight: 600;")
-
-        lbl_retry = QLabel("Lặp Talk (ms):")
-        lbl_retry.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.spn_retry = QSpinBox()
-        self.spn_retry.setRange(500, 10000)
-        self.spn_retry.setSingleStep(100)
-        self.spn_retry.setFixedWidth(74)
-
-        ol.addWidget(self.chk_auto_ev)
-        ol.addWidget(self.cmb_ev_cmd)
-        ol.addWidget(self.chk_auto_yes)
-        ol.addWidget(self.chk_auto_helper_santa)
-        ol.addStretch(1)
-        ol.addWidget(lbl_retry)
-        ol.addWidget(self.spn_retry)
-        bl.addWidget(opt_bar)
-
-        # Row 3: Santa Town (Map 62) Destination & Hold Coordinates Bar
-        dest_bar = QFrame()
-        dest_bar.setProperty("surface", "stripMoss")
-        dl = QHBoxLayout(dest_bar)
-        dl.setContentsMargins(10, 6, 10, 6)
-        dl.setSpacing(8)
-
-        self.chk_enable_dest = QCheckBox("Đích Map Santa (62):")
-        self.chk_enable_dest.setStyleSheet("color: #4ade80; font-weight: 700; font-size: 11px;")
-
-        lbl_x = QLabel("X:")
-        lbl_x.setStyleSheet("color: #cbd5e1; font-weight: 700;")
-        self.spn_dest_x = QSpinBox()
-        self.spn_dest_x.setRange(0, 255)
-        self.spn_dest_x.setFixedWidth(62)
-
-        lbl_y = QLabel("Y:")
-        lbl_y.setStyleSheet("color: #cbd5e1; font-weight: 700;")
-        self.spn_dest_y = QSpinBox()
-        self.spn_dest_y.setRange(0, 255)
-        self.spn_dest_y.setFixedWidth(62)
-
-        lbl_tol = QLabel("Sai số:")
-        lbl_tol.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.spn_tol = QSpinBox()
-        self.spn_tol.setRange(1, 10)
-        self.spn_tol.setFixedWidth(50)
-
-        self.chk_hold_dest = QCheckBox("Giữ / Fix tọa độ (lệch tự kéo về)")
-        self.btn_grab_pos = QPushButton("Lấy tọa độ Map 62 từ Acc")
-        self.btn_grab_pos.setProperty("tone", "primary")
-        self.btn_set_acc_dest = QPushButton("Đặt tọa độ riêng cho Acc")
-        self.btn_set_acc_dest.setProperty("tone", "purple")
-
-        dl.addWidget(self.chk_enable_dest)
-        dl.addWidget(lbl_x)
-        dl.addWidget(self.spn_dest_x)
-        dl.addWidget(lbl_y)
-        dl.addWidget(self.spn_dest_y)
-        dl.addWidget(lbl_tol)
-        dl.addWidget(self.spn_tol)
-        dl.addWidget(self.chk_hold_dest)
-        dl.addStretch(1)
-        dl.addWidget(self.btn_grab_pos)
-        dl.addWidget(self.btn_set_acc_dest)
-        bl.addWidget(dest_bar)
-
-        # Row 4: Auto Reset Cycle + Lorencia Lv10 + Auto Add Points
-        rs_bar = QFrame()
-        rs_bar.setProperty("surface", "stripAmber")
-        rsl_outer = QVBoxLayout(rs_bar)
-        rsl_outer.setContentsMargins(10, 6, 10, 6)
-        rsl_outer.setSpacing(6)
-
-        # Sub-row 4A: Reset trigger & Lorencia leveling spot
-        rsl1 = QHBoxLayout()
-        rsl1.setSpacing(8)
-
-        self.chk_auto_reset = QCheckBox("Bật Auto Reset vòng lặp (Santa → Lorencia → Lv10 → Santa)")
-        self.chk_auto_reset.setStyleSheet("color: #fbbf24; font-weight: 700; font-size: 11px;")
-
-        self.cmb_rs_mode = QComboBox()
-        self.cmb_rs_mode.addItems(["Mốc tự động (bảng game)", "Mốc cố định:"])
-
-        self.spn_rs_lv = QSpinBox()
-        self.spn_rs_lv.setRange(50, 1000)
-        self.spn_rs_lv.setFixedWidth(64)
-
-        lbl_ret = QLabel("Vào lại Santa ở Lv:")
-        lbl_ret.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.spn_return_lv = QSpinBox()
-        self.spn_return_lv.setRange(10, 400)
-        self.spn_return_lv.setFixedWidth(56)
-
-        lbl_lor = QLabel("Bãi Lorencia:")
-        lbl_lor.setStyleSheet("color: #fbbf24; font-weight: 700; font-size: 11px;")
-        lbl_lx = QLabel("X:")
-        lbl_lx.setStyleSheet("color: #cbd5e1; font-weight: 700;")
-        self.spn_lor_x = QSpinBox()
-        self.spn_lor_x.setRange(0, 255)
-        self.spn_lor_x.setFixedWidth(64)
-        lbl_ly = QLabel("Y:")
-        lbl_ly.setStyleSheet("color: #cbd5e1; font-weight: 700;")
-        self.spn_lor_y = QSpinBox()
-        self.spn_lor_y.setRange(0, 255)
-        self.spn_lor_y.setFixedWidth(64)
-
-        self.btn_grab_lor = QPushButton("Lấy bãi Lor từ Acc")
-        self.btn_set_acc_rs_lv = QPushButton("Đặt Lv RS riêng")
-        self.btn_set_acc_rs_lv.setProperty("tone", "purple")
-
-        rsl1.addWidget(self.chk_auto_reset)
-        rsl1.addWidget(self.cmb_rs_mode)
-        rsl1.addWidget(self.spn_rs_lv)
-        rsl1.addWidget(lbl_ret)
-        rsl1.addWidget(self.spn_return_lv)
-        rsl1.addWidget(lbl_lor)
-        rsl1.addWidget(lbl_lx)
-        rsl1.addWidget(self.spn_lor_x)
-        rsl1.addWidget(lbl_ly)
-        rsl1.addWidget(self.spn_lor_y)
-        rsl1.addStretch(1)
-        rsl1.addWidget(self.btn_grab_lor)
-        rsl1.addWidget(self.btn_set_acc_rs_lv)
-        rsl_outer.addLayout(rsl1)
-
-        # Sub-row 4B: Auto Add Points (/f /a /v /e /c)
-        rsl2 = QHBoxLayout()
-        rsl2.setSpacing(6)
-
-        self.chk_auto_point = QCheckBox("Tự cộng Point (/f /a /v /e /c)")
-        self.chk_auto_point.setStyleSheet("color: #c084fc; font-weight: 700; font-size: 11px;")
-
-        self.cmb_stat_mode = QComboBox()
-        self.cmb_stat_mode.addItems(["Tự động theo Class (16 class)", "Tỷ lệ tùy chỉnh (%):"])
-
-        def _make_stat_pair(lbl_txt: str) -> tuple[QLabel, QSpinBox]:
-            lb = QLabel(lbl_txt)
-            lb.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 700;")
-            sp = QSpinBox()
-            sp.setRange(0, 100)
-            sp.setFixedWidth(54)
-            return lb, sp
-
-        lbl_str, self.spn_str = _make_stat_pair("STR:")
-        lbl_agi, self.spn_agi = _make_stat_pair("AGI:")
-        lbl_vit, self.spn_vit = _make_stat_pair("VIT:")
-        lbl_ene, self.spn_ene = _make_stat_pair("ENE:")
-        lbl_cmd, self.spn_cmd = _make_stat_pair("CMD:")
-
-        lbl_minp = QLabel("Cộng khi ≥:")
-        lbl_minp.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.spn_min_pts = QSpinBox()
-        self.spn_min_pts.setRange(1, 5000)
-        self.spn_min_pts.setFixedWidth(64)
-
-        rsl2.addWidget(self.chk_auto_point)
-        rsl2.addWidget(self.cmb_stat_mode)
-        for lb, sp in (
-            (lbl_str, self.spn_str),
-            (lbl_agi, self.spn_agi),
-            (lbl_vit, self.spn_vit),
-            (lbl_ene, self.spn_ene),
-            (lbl_cmd, self.spn_cmd),
+        for b in (
+            self.btn_scan,
+            self.btn_pt_now,
+            self.btn_trim_ram_now,
+            self.btn_start_selected,
+            self.btn_stop_all,
         ):
-            rsl2.addWidget(lb)
-            rsl2.addWidget(sp)
-        rsl2.addStretch(1)
-        rsl2.addWidget(lbl_minp)
-        rsl2.addWidget(self.spn_min_pts)
-        rsl_outer.addLayout(rsl2)
+            tl.addWidget(b)
+        bl.addWidget(top_bar)
 
-        bl.addWidget(rs_bar)
+        # ── Main Stacked Workspace (3 trang thoáng, rõ ràng) ──────────────────
+        self.main_stack = QStackedWidget()
 
-        # Row 5: Auto Party trong Map Bar
-        pt_bar = QFrame()
-        pt_bar.setProperty("surface", "stripCyan")
-        ptl = QHBoxLayout(pt_bar)
-        ptl.setContentsMargins(10, 6, 10, 6)
-        ptl.setSpacing(8)
+        # =====================================================================
+        # PAGE 0: ĐIỀU HÀNH & NHIỀU PARTY (MẶC ĐỊNH — RỘNG RÃI, SỬA TỌA ĐỘ TRỰC TIẾP)
+        # =====================================================================
+        ops_page = QWidget()
+        ops_lay = QVBoxLayout(ops_page)
+        ops_lay.setContentsMargins(0, 0, 0, 0)
+        ops_lay.setSpacing(6)
 
-        self.chk_auto_pt = QCheckBox("Auto PT với nhau trong map")
-        self.chk_auto_pt.setStyleSheet("color: #38bdf8; font-weight: 700; font-size: 11px;")
+        ops_split = QSplitter(Qt.Vertical)
+        ops_split.setChildrenCollapsible(False)
 
-        lbl_pt_scope = QLabel("Phạm vi:")
-        lbl_pt_scope.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.cmb_pt_scope = QComboBox()
-        self.cmb_pt_scope.addItem("Chỉ Map Santa (62)", "santa_only")
-        self.cmb_pt_scope.addItem("Santa (62) & Lorencia (0)", "santa_and_lor")
-        self.cmb_pt_scope.addItem("Mọi map cùng nhau (trừ EV)", "any_map")
+        # -- Khung trên: Bảng Tài Khoản --
+        acc_card = QFrame()
+        acc_card.setProperty("surface", "card")
+        acc_lay = QVBoxLayout(acc_card)
+        acc_lay.setContentsMargins(8, 6, 8, 6)
+        acc_lay.setSpacing(5)
 
-        lbl_pt_lead = QLabel("Chủ PT:")
-        lbl_pt_lead.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.cmb_pt_leader = QComboBox()
-        self.cmb_pt_leader.setMinimumWidth(160)
-        self.cmb_pt_leader.addItem("Tự động (chia nhóm 5)", "")
+        acc_bar = QHBoxLayout()
+        acc_bar.setSpacing(6)
+        lbl_acc_hdr = QLabel("DANH SÁCH TÀI KHOẢN")
+        lbl_acc_hdr.setStyleSheet("color: #e2e8f0; font-size: 11px; font-weight: 800; letter-spacing: 0.3px;")
+        self.btn_sel_all = QPushButton("Chọn tất cả")
+        self.btn_sel_all.setProperty("compact", True)
+        self.btn_sel_ev = QPushButton("Chọn EV/Santa")
+        self.btn_sel_ev.setProperty("compact", True)
+        self.btn_sel_none = QPushButton("Bỏ chọn")
+        self.btn_sel_none.setProperty("tone", "ghost")
+        self.btn_sel_none.setProperty("compact", True)
 
-        lbl_pt_dist = QLabel("Tầm mời (ô):")
-        lbl_pt_dist.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.spn_pt_dist = QSpinBox()
-        self.spn_pt_dist.setRange(4, 40)
-        self.spn_pt_dist.setFixedWidth(54)
+        lbl_flt = QLabel("Lọc PT:")
+        lbl_flt.setStyleSheet("color: #94a3b8; font-size: 11px; margin-left: 6px;")
+        self.cmb_filter_pt = QComboBox()
+        self.cmb_filter_pt.setMinimumWidth(145)
+        self.cmb_filter_pt.addItem("Tất cả tài khoản", "__all__")
 
-        self.chk_pt_only_own = QCheckBox("Chỉ nhận PT acc của mình")
-        self.btn_pt_now = QPushButton("Ghép PT ngay")
-        self.btn_pt_now.setProperty("tone", "primary")
+        self.btn_set_acc_dest = QPushButton("Tọa độ riêng Acc")
+        self.btn_set_acc_dest.setProperty("tone", "purple")
+        self.btn_set_acc_dest.setProperty("compact", True)
+        self.btn_set_acc_rs_lv = QPushButton("Lv RS riêng")
+        self.btn_set_acc_rs_lv.setProperty("tone", "purple")
+        self.btn_set_acc_rs_lv.setProperty("compact", True)
 
-        ptl.addWidget(self.chk_auto_pt)
-        ptl.addWidget(lbl_pt_scope)
-        ptl.addWidget(self.cmb_pt_scope)
-        ptl.addWidget(lbl_pt_lead)
-        ptl.addWidget(self.cmb_pt_leader)
-        ptl.addWidget(lbl_pt_dist)
-        ptl.addWidget(self.spn_pt_dist)
-        ptl.addWidget(self.chk_pt_only_own)
-        ptl.addStretch(1)
-        ptl.addWidget(self.btn_pt_now)
-        bl.addWidget(pt_bar)
+        acc_bar.addWidget(lbl_acc_hdr)
+        acc_bar.addWidget(self.btn_sel_all)
+        acc_bar.addWidget(self.btn_sel_ev)
+        acc_bar.addWidget(self.btn_sel_none)
+        acc_bar.addWidget(lbl_flt)
+        acc_bar.addWidget(self.cmb_filter_pt)
+        acc_bar.addStretch(1)
+        acc_bar.addWidget(self.btn_set_acc_dest)
+        acc_bar.addWidget(self.btn_set_acc_rs_lv)
+        acc_lay.addLayout(acc_bar)
 
-        # Row 6: Eco Mode (Tiết kiệm RAM & Giới hạn FPS)
-        eco_bar = QFrame()
-        eco_bar.setProperty("surface", "stripEco")
-        el = QHBoxLayout(eco_bar)
-        el.setContentsMargins(10, 5, 10, 5)
-        el.setSpacing(8)
-
-        self.chk_eco_fps = QCheckBox("Eco Mode: Giới hạn FPS khi chạy Auto")
-        self.chk_eco_fps.setStyleSheet("color: #34d399; font-weight: 700; font-size: 11px;")
-
-        self.spn_eco_fps = QSpinBox()
-        self.spn_eco_fps.setRange(5, 60)
-        self.spn_eco_fps.setSuffix(" FPS")
-        self.spn_eco_fps.setFixedWidth(74)
-
-        self.chk_eco_ram = QCheckBox("Tự dọn RAM định kỳ (IL2CPP GC + Trim)")
-        self.chk_eco_ram.setStyleSheet("color: #cbd5e1; font-size: 11px;")
-
-        lbl_eco_sec = QLabel("Mỗi:")
-        lbl_eco_sec.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        self.spn_eco_ram_sec = QSpinBox()
-        self.spn_eco_ram_sec.setRange(15, 600)
-        self.spn_eco_ram_sec.setSingleStep(15)
-        self.spn_eco_ram_sec.setSuffix("s")
-        self.spn_eco_ram_sec.setFixedWidth(68)
-
-        self.btn_trim_ram_now = QPushButton("Dọn RAM ngay")
-        self.btn_trim_ram_now.setProperty("tone", "success")
-
-        el.addWidget(self.chk_eco_fps)
-        el.addWidget(self.spn_eco_fps)
-        el.addWidget(self.chk_eco_ram)
-        el.addWidget(lbl_eco_sec)
-        el.addWidget(self.spn_eco_ram_sec)
-        el.addStretch(1)
-        el.addWidget(self.btn_trim_ram_now)
-        bl.addWidget(eco_bar)
-
-        # Vertical Splitter: Accounts Table (top) + Log/Sniffer Tabs (bottom)
-        vsplit = QSplitter(Qt.Vertical)
-        vsplit.setChildrenCollapsible(False)
-
-        self.tbl_accs = QTableWidget(0, 13)
+        self.tbl_accs = QTableWidget(0, 14)
         self.tbl_accs.setHorizontalHeaderLabels([
             "Chọn",
             "PID",
@@ -3241,6 +3872,7 @@ class SnowmanSantaWindow(QMainWindow):
             "Point",
             "Sao",
             "Helper",
+            "Nhóm PT",
             "Party",
             "Map hiện tại",
             "Tọa độ",
@@ -3251,40 +3883,454 @@ class SnowmanSantaWindow(QMainWindow):
         self.tbl_accs.setAlternatingRowColors(True)
         self.tbl_accs.setSelectionBehavior(QTableWidget.SelectRows)
         self.tbl_accs.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_accs.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tbl_accs.verticalHeader().setVisible(False)
-        self.tbl_accs.horizontalHeader().setSectionResizeMode(11, QHeaderView.Stretch)
-        self.tbl_accs.setColumnWidth(0, 44)
-        self.tbl_accs.setColumnWidth(1, 56)
-        self.tbl_accs.setColumnWidth(2, 104)
-        self.tbl_accs.setColumnWidth(3, 136)
-        self.tbl_accs.setColumnWidth(4, 52)
-        self.tbl_accs.setColumnWidth(5, 62)
-        self.tbl_accs.setColumnWidth(6, 54)
-        self.tbl_accs.setColumnWidth(7, 114)
-        self.tbl_accs.setColumnWidth(8, 130)
-        self.tbl_accs.setColumnWidth(9, 72)
-        self.tbl_accs.setColumnWidth(10, 106)
-        self.tbl_accs.setColumnWidth(12, 84)
-        vsplit.addWidget(self.tbl_accs)
+        self.tbl_accs.horizontalHeader().setSectionResizeMode(12, QHeaderView.Stretch)
+        self.tbl_accs.setColumnWidth(0, 42)
+        self.tbl_accs.setColumnWidth(1, 50)
+        self.tbl_accs.setColumnWidth(2, 102)
+        self.tbl_accs.setColumnWidth(3, 128)
+        self.tbl_accs.setColumnWidth(4, 46)
+        self.tbl_accs.setColumnWidth(5, 54)
+        self.tbl_accs.setColumnWidth(6, 48)
+        self.tbl_accs.setColumnWidth(7, 94)
+        self.tbl_accs.setColumnWidth(8, 106)
+        self.tbl_accs.setColumnWidth(9, 120)
+        self.tbl_accs.setColumnWidth(10, 68)
+        self.tbl_accs.setColumnWidth(11, 118)
+        self.tbl_accs.setColumnWidth(13, 74)
+        acc_lay.addWidget(self.tbl_accs, 1)
+        ops_split.addWidget(acc_card)
 
-        # Bottom panel: 2 tabs
-        bottom = QFrame()
-        bottom.setProperty("surface", "card")
-        bot_lay = QVBoxLayout(bottom)
-        bot_lay.setContentsMargins(8, 7, 8, 7)
-        bot_lay.setSpacing(6)
+        # -- Khung dưới: Bảng Nhiều Party & Tọa độ riêng (SỬA X/Y TRỰC TIẾP TỪNG PARTY!) --
+        pt_card = QFrame()
+        pt_card.setProperty("surface", "card")
+        pt_lay = QVBoxLayout(pt_card)
+        pt_lay.setContentsMargins(8, 6, 8, 6)
+        pt_lay.setSpacing(6)
 
-        nav = QHBoxLayout()
-        nav.setSpacing(6)
-        self.btn_tab_log = QPushButton("Nhật ký Santa + Auto Reset")
+        pt_tools = QHBoxLayout()
+        pt_tools.setSpacing(6)
+        self.lbl_party_section_title = QLabel("NHÓM PARTY & TỌA ĐỘ RIÊNG (0)")
+        self.lbl_party_section_title.setStyleSheet(
+            "color: #38bdf8; font-size: 11px; font-weight: 800; letter-spacing: 0.3px;"
+        )
+        self.btn_pt_add = QPushButton("+ Thêm Party")
+        self.btn_pt_add.setProperty("tone", "success")
+        self.btn_pt_add.setProperty("compact", True)
+        self.btn_auto_split_pt = QPushButton("Chia nhanh nhóm 5")
+        self.btn_auto_split_pt.setProperty("tone", "purple")
+        self.btn_auto_split_pt.setProperty("compact", True)
+        self.btn_pt_assign_checked = QPushButton("Gán Acc đã tích → PT chọn")
+        self.btn_pt_assign_checked.setProperty("tone", "primary")
+        self.btn_pt_assign_checked.setProperty("compact", True)
+        self.btn_pt_edit = QPushButton("Sửa thành viên")
+        self.btn_pt_edit.setProperty("compact", True)
+        self.btn_pt_del = QPushButton("Xóa PT")
+        self.btn_pt_del.setProperty("tone", "danger")
+        self.btn_pt_del.setProperty("compact", True)
+
+        self.btn_pt_start_group = QPushButton("Chạy PT chọn")
+        self.btn_pt_start_group.setProperty("tone", "success")
+        self.btn_pt_start_group.setProperty("compact", True)
+        self.btn_pt_stop_group = QPushButton("Dừng PT chọn")
+        self.btn_pt_stop_group.setProperty("tone", "danger")
+        self.btn_pt_stop_group.setProperty("compact", True)
+
+        pt_tools.addWidget(self.lbl_party_section_title)
+        for b in (
+            self.btn_pt_add,
+            self.btn_auto_split_pt,
+            self.btn_pt_assign_checked,
+            self.btn_pt_edit,
+            self.btn_pt_del,
+        ):
+            pt_tools.addWidget(b)
+        pt_tools.addStretch(1)
+        pt_tools.addWidget(self.btn_pt_start_group)
+        pt_tools.addWidget(self.btn_pt_stop_group)
+        pt_lay.addLayout(pt_tools)
+
+        self.lbl_party_empty_hint = QLabel(
+            "💡 Chưa có nhóm Party nào — bấm 'Chia nhanh nhóm 5' hoặc '+ Thêm Party' để tạo PT 1, PT 2, PT 3... "
+            "rồi nhập trực tiếp tọa độ Map Santa (62) & Lorencia riêng ngay trên từng dòng Party!"
+        )
+        self.lbl_party_empty_hint.setWordWrap(True)
+        self.lbl_party_empty_hint.setStyleSheet(
+            "background-color: #0b192c; border: 1px dashed #2563eb; border-radius: 6px; "
+            "color: #93c5fd; padding: 7px 10px; font-size: 11px;"
+        )
+        pt_lay.addWidget(self.lbl_party_empty_hint)
+
+        self.tbl_parties = QTableWidget(0, 6)
+        self.tbl_parties.setHorizontalHeaderLabels([
+            "Nhóm Party",
+            "Tọa độ Santa (Map 62) — Sửa trực tiếp",
+            "Bãi Lorencia (Map 0) riêng",
+            "Chủ PT nhóm",
+            "Thành viên (Online / 5) — Nhấp đúp sửa",
+            "Thao tác PT",
+        ])
+        self.tbl_parties.setAlternatingRowColors(True)
+        self.tbl_parties.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl_parties.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_parties.verticalHeader().setVisible(False)
+        self.tbl_parties.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        self.tbl_parties.setColumnWidth(0, 128)
+        self.tbl_parties.setColumnWidth(1, 238)
+        self.tbl_parties.setColumnWidth(2, 224)
+        self.tbl_parties.setColumnWidth(3, 132)
+        self.tbl_parties.setColumnWidth(5, 144)
+        pt_lay.addWidget(self.tbl_parties, 1)
+
+        # Thanh bật/tắt nhanh các chế độ chính ngay dưới bảng Party (khỏi chuyển tab)
+        quick_strip = QFrame()
+        quick_strip.setProperty("surface", "utilbar")
+        ql = QHBoxLayout(quick_strip)
+        ql.setContentsMargins(8, 4, 8, 4)
+        ql.setSpacing(12)
+
+        self.chk_quick_reset = QCheckBox("Auto Reset")
+        self.chk_quick_reset.setStyleSheet("color: #fbbf24; font-weight: 700; font-size: 11px;")
+        self.chk_quick_pt = QCheckBox("Auto PT")
+        self.chk_quick_pt.setStyleSheet("color: #38bdf8; font-weight: 700; font-size: 11px;")
+        self.chk_quick_hold = QCheckBox("Fix tọa độ")
+        self.chk_quick_hold.setStyleSheet("color: #4ade80; font-weight: 700; font-size: 11px;")
+        self.chk_quick_eco = QCheckBox("Eco FPS")
+        self.chk_quick_eco.setStyleSheet("color: #34d399; font-weight: 700; font-size: 11px;")
+
+        self.lbl_quick_defaults = QLabel("Mặc định acc Tự do: Santa (205, 25) • Lorencia (70, 147)")
+        self.lbl_quick_defaults.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.btn_open_settings = QPushButton("Cài đặt chi tiết →")
+        self.btn_open_settings.setProperty("tone", "ghost")
+        self.btn_open_settings.setProperty("compact", True)
+
+        ql.addWidget(self.chk_quick_reset)
+        ql.addWidget(self.chk_quick_pt)
+        ql.addWidget(self.chk_quick_hold)
+        ql.addWidget(self.chk_quick_eco)
+        ql.addStretch(1)
+        ql.addWidget(self.lbl_quick_defaults)
+        ql.addWidget(self.btn_open_settings)
+        pt_lay.addWidget(quick_strip)
+
+        ops_split.addWidget(pt_card)
+        ops_split.setSizes([360, 290])
+        ops_lay.addWidget(ops_split, 1)
+        self.main_stack.addWidget(ops_page)
+
+        # =====================================================================
+        # PAGE 1: CÀI ĐẶT AUTO (4 THẺ 2x2 GỌN GÀNG, THOÁNG MẮT)
+        # =====================================================================
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_host = QWidget()
+        grid = QGridLayout(settings_host)
+        grid.setContentsMargins(2, 2, 2, 2)
+        grid.setSpacing(10)
+
+        def _make_card(title: str, accent: str) -> tuple[QFrame, QVBoxLayout]:
+            card = QFrame()
+            card.setProperty("surface", "settingCard")
+            v = QVBoxLayout(card)
+            v.setContentsMargins(14, 12, 14, 12)
+            v.setSpacing(9)
+            hdr = QLabel(title)
+            hdr.setStyleSheet(
+                f"color: {accent}; font-size: 12px; font-weight: 800; letter-spacing: 0.3px; "
+                "padding-bottom: 4px; border-bottom: 1px solid #1e293b;"
+            )
+            v.addWidget(hdr)
+            return card, v
+
+        # Card 1: Event Square & Santa (Map 62)
+        c_santa, c_santa_l = _make_card("1. VÀO EVENT SQUARE & MAP SANTA (62)", "#4ade80")
+        ev_r = QHBoxLayout()
+        ev_r.setSpacing(8)
+        self.chk_auto_ev = QCheckBox("Tự về Event Square")
+        self.cmb_ev_cmd = QComboBox()
+        self.cmb_ev_cmd.addItems(["/m ev  (Map 40 - Thường)", "/m evm (Map 65 - Master)"])
+        ev_r.addWidget(self.chk_auto_ev)
+        ev_r.addWidget(self.cmb_ev_cmd, 1)
+        c_santa_l.addLayout(ev_r)
+
+        self.chk_auto_yes = QCheckBox("Tự bấm YES hộp thoại (chặn 'leave santa')")
+        self.chk_auto_helper_santa = QCheckBox("Tự bật MuHelper khi tới bãi Map 62")
+        self.chk_auto_helper_santa.setStyleSheet("color: #38bdf8; font-weight: 600;")
+        c_santa_l.addWidget(self.chk_auto_yes)
+        c_santa_l.addWidget(self.chk_auto_helper_santa)
+
+        dest_r1 = QHBoxLayout()
+        dest_r1.setSpacing(8)
+        self.chk_enable_dest = QCheckBox("Bật chạy về tọa độ đích Map 62")
+        self.chk_enable_dest.setStyleSheet("color: #4ade80; font-weight: 700;")
+        self.chk_hold_dest = QCheckBox("Giữ / Fix tọa độ (lệch tự kéo về)")
+        dest_r1.addWidget(self.chk_enable_dest)
+        dest_r1.addWidget(self.chk_hold_dest)
+        dest_r1.addStretch(1)
+        c_santa_l.addLayout(dest_r1)
+
+        dest_r2 = QHBoxLayout()
+        dest_r2.setSpacing(8)
+        lbl_def_s = QLabel("Tọa độ mặc định (acc Tự do):")
+        lbl_def_s.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.spn_dest_x = QSpinBox()
+        self.spn_dest_x.setRange(0, 255)
+        self.spn_dest_x.setFixedWidth(64)
+        self.spn_dest_y = QSpinBox()
+        self.spn_dest_y.setRange(0, 255)
+        self.spn_dest_y.setFixedWidth(64)
+        self.btn_grab_pos = QPushButton("Lấy từ Acc chọn")
+        self.btn_grab_pos.setProperty("tone", "primary")
+        dest_r2.addWidget(lbl_def_s)
+        dest_r2.addWidget(QLabel("X:"))
+        dest_r2.addWidget(self.spn_dest_x)
+        dest_r2.addWidget(QLabel("Y:"))
+        dest_r2.addWidget(self.spn_dest_y)
+        dest_r2.addWidget(self.btn_grab_pos)
+        dest_r2.addStretch(1)
+        c_santa_l.addLayout(dest_r2)
+
+        dest_r3 = QHBoxLayout()
+        dest_r3.setSpacing(8)
+        lbl_tol = QLabel("Sai số tọa độ (ô):")
+        lbl_tol.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.spn_tol = QSpinBox()
+        self.spn_tol.setRange(1, 10)
+        self.spn_tol.setFixedWidth(56)
+        lbl_retry = QLabel("Lặp Talk Snowman (ms):")
+        lbl_retry.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.spn_retry = QSpinBox()
+        self.spn_retry.setRange(500, 10000)
+        self.spn_retry.setSingleStep(100)
+        self.spn_retry.setFixedWidth(78)
+        dest_r3.addWidget(lbl_tol)
+        dest_r3.addWidget(self.spn_tol)
+        dest_r3.addSpacing(12)
+        dest_r3.addWidget(lbl_retry)
+        dest_r3.addWidget(self.spn_retry)
+        dest_r3.addStretch(1)
+        c_santa_l.addLayout(dest_r3)
+
+        lbl_s_note = QLabel("• Lưu ý: Acc đã thuộc nhóm Party sẽ tự chạy theo tọa độ riêng của Party đó (chỉnh ở tab Điều hành & Nhiều Party).")
+        lbl_s_note.setWordWrap(True)
+        lbl_s_note.setStyleSheet("color: #64748b; font-size: 11px;")
+        c_santa_l.addWidget(lbl_s_note)
+        c_santa_l.addStretch(1)
+        grid.addWidget(c_santa, 0, 0)
+
+        # Card 2: Auto Reset & Lorencia
+        c_rs, c_rs_l = _make_card("2. AUTO RESET VÒNG LẶP & BÃI LORENCIA (MAP 0)", "#fbbf24")
+        self.chk_auto_reset = QCheckBox("Bật Auto Reset vòng lặp (Santa → Lor → /reset → Santa)")
+        self.chk_auto_reset.setStyleSheet("color: #fbbf24; font-weight: 700;")
+        c_rs_l.addWidget(self.chk_auto_reset)
+
+        rs_r1 = QHBoxLayout()
+        rs_r1.setSpacing(8)
+        lbl_rsm = QLabel("Mốc Reset:")
+        lbl_rsm.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.cmb_rs_mode = QComboBox()
+        self.cmb_rs_mode.addItems(["Mốc tự động (bảng game)", "Mốc cố định:"])
+        self.spn_rs_lv = QSpinBox()
+        self.spn_rs_lv.setRange(50, 1000)
+        self.spn_rs_lv.setFixedWidth(68)
+        rs_r1.addWidget(lbl_rsm)
+        rs_r1.addWidget(self.cmb_rs_mode, 1)
+        rs_r1.addWidget(self.spn_rs_lv)
+        c_rs_l.addLayout(rs_r1)
+
+        rs_r2 = QHBoxLayout()
+        rs_r2.setSpacing(8)
+        lbl_ret = QLabel("Quay lại Santa khi đạt Lv:")
+        lbl_ret.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.spn_return_lv = QSpinBox()
+        self.spn_return_lv.setRange(10, 400)
+        self.spn_return_lv.setFixedWidth(64)
+        rs_r2.addWidget(lbl_ret)
+        rs_r2.addWidget(self.spn_return_lv)
+        rs_r2.addStretch(1)
+        c_rs_l.addLayout(rs_r2)
+
+        rs_r3 = QHBoxLayout()
+        rs_r3.setSpacing(8)
+        lbl_lor = QLabel("Bãi Lorencia mặc định:")
+        lbl_lor.setStyleSheet("color: #fbbf24; font-weight: 700; font-size: 11px;")
+        self.spn_lor_x = QSpinBox()
+        self.spn_lor_x.setRange(0, 255)
+        self.spn_lor_x.setFixedWidth(64)
+        self.spn_lor_y = QSpinBox()
+        self.spn_lor_y.setRange(0, 255)
+        self.spn_lor_y.setFixedWidth(64)
+        self.btn_grab_lor = QPushButton("Lấy từ Acc chọn")
+        self.btn_grab_lor.setProperty("tone", "primary")
+        rs_r3.addWidget(lbl_lor)
+        rs_r3.addWidget(QLabel("X:"))
+        rs_r3.addWidget(self.spn_lor_x)
+        rs_r3.addWidget(QLabel("Y:"))
+        rs_r3.addWidget(self.spn_lor_y)
+        rs_r3.addWidget(self.btn_grab_lor)
+        rs_r3.addStretch(1)
+        c_rs_l.addLayout(rs_r3)
+
+        lbl_rs_note = QLabel("• Mỗi Party có thể bật bãi Lorencia riêng trên bảng Party để tránh dẫm bãi khi Reset cùng lúc.")
+        lbl_rs_note.setWordWrap(True)
+        lbl_rs_note.setStyleSheet("color: #64748b; font-size: 11px;")
+        c_rs_l.addWidget(lbl_rs_note)
+        c_rs_l.addStretch(1)
+        grid.addWidget(c_rs, 0, 1)
+
+        # Card 3: Auto Cộng Point
+        c_pts, c_pts_l = _make_card("3. TỰ ĐỘNG CỘNG POINT (/f /a /v /e /c)", "#c084fc")
+        self.chk_auto_point = QCheckBox("Bật tự cộng Point khi có điểm dư")
+        self.chk_auto_point.setStyleSheet("color: #c084fc; font-weight: 700;")
+        c_pts_l.addWidget(self.chk_auto_point)
+
+        pt_r1 = QHBoxLayout()
+        pt_r1.setSpacing(8)
+        self.cmb_stat_mode = QComboBox()
+        self.cmb_stat_mode.addItems(["Tự động theo Class (16 class)", "Tỷ lệ tùy chỉnh (%):"])
+        lbl_minp = QLabel("Cộng khi ≥:")
+        lbl_minp.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.spn_min_pts = QSpinBox()
+        self.spn_min_pts.setRange(1, 5000)
+        self.spn_min_pts.setFixedWidth(68)
+        pt_r1.addWidget(self.cmb_stat_mode, 1)
+        pt_r1.addWidget(lbl_minp)
+        pt_r1.addWidget(self.spn_min_pts)
+        c_pts_l.addLayout(pt_r1)
+
+        pt_r2 = QHBoxLayout()
+        pt_r2.setSpacing(8)
+
+        def _make_stat_pair(lbl_txt: str) -> tuple[QLabel, QSpinBox]:
+            lb = QLabel(lbl_txt)
+            lb.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 700;")
+            sp = QSpinBox()
+            sp.setRange(0, 100)
+            sp.setFixedWidth(56)
+            return lb, sp
+
+        lbl_str, self.spn_str = _make_stat_pair("STR:")
+        lbl_agi, self.spn_agi = _make_stat_pair("AGI:")
+        lbl_vit, self.spn_vit = _make_stat_pair("VIT:")
+        lbl_ene, self.spn_ene = _make_stat_pair("ENE:")
+        lbl_cmd, self.spn_cmd = _make_stat_pair("CMD:")
+        for lb, sp in (
+            (lbl_str, self.spn_str),
+            (lbl_agi, self.spn_agi),
+            (lbl_vit, self.spn_vit),
+            (lbl_ene, self.spn_ene),
+            (lbl_cmd, self.spn_cmd),
+        ):
+            pt_r2.addWidget(lb)
+            pt_r2.addWidget(sp)
+        pt_r2.addStretch(1)
+        c_pts_l.addLayout(pt_r2)
+        c_pts_l.addStretch(1)
+        grid.addWidget(c_pts, 1, 0)
+
+        # Card 4: Auto Party & Eco Mode
+        c_pe, c_pe_l = _make_card("4. AUTO PARTY & ECO MODE (FPS / RAM)", "#38bdf8")
+        pe_r1 = QHBoxLayout()
+        pe_r1.setSpacing(8)
+        self.chk_auto_pt = QCheckBox("Bật Auto PT trong map")
+        self.chk_auto_pt.setStyleSheet("color: #38bdf8; font-weight: 700;")
+        self.chk_pt_only_own = QCheckBox("Chỉ nhận PT cùng nhóm")
+        pe_r1.addWidget(self.chk_auto_pt)
+        pe_r1.addWidget(self.chk_pt_only_own)
+        pe_r1.addStretch(1)
+        c_pe_l.addLayout(pe_r1)
+
+        pe_r2 = QHBoxLayout()
+        pe_r2.setSpacing(8)
+        lbl_pt_scope = QLabel("Phạm vi:")
+        lbl_pt_scope.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.cmb_pt_scope = QComboBox()
+        self.cmb_pt_scope.addItem("Chỉ Map Santa (62)", "santa_only")
+        self.cmb_pt_scope.addItem("Santa (62) & Lorencia (0)", "santa_and_lor")
+        self.cmb_pt_scope.addItem("Mọi map cùng nhau (trừ EV)", "any_map")
+        lbl_pt_dist = QLabel("Tầm mời (ô):")
+        lbl_pt_dist.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.spn_pt_dist = QSpinBox()
+        self.spn_pt_dist.setRange(4, 40)
+        self.spn_pt_dist.setFixedWidth(56)
+        pe_r2.addWidget(lbl_pt_scope)
+        pe_r2.addWidget(self.cmb_pt_scope, 1)
+        pe_r2.addWidget(lbl_pt_dist)
+        pe_r2.addWidget(self.spn_pt_dist)
+        c_pe_l.addLayout(pe_r2)
+
+        pe_r3 = QHBoxLayout()
+        pe_r3.setSpacing(8)
+        lbl_pt_lead = QLabel("Chủ PT (acc Tự do):")
+        lbl_pt_lead.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.cmb_pt_leader = QComboBox()
+        self.cmb_pt_leader.addItem("Tự động (chia nhóm 5)", "")
+        pe_r3.addWidget(lbl_pt_lead)
+        pe_r3.addWidget(self.cmb_pt_leader, 1)
+        c_pe_l.addLayout(pe_r3)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet("color: #1e293b; background-color: #1e293b; max-height: 1px;")
+        c_pe_l.addWidget(sep)
+
+        eco_r1 = QHBoxLayout()
+        eco_r1.setSpacing(8)
+        self.chk_eco_fps = QCheckBox("Eco Mode: Giới hạn FPS game")
+        self.chk_eco_fps.setStyleSheet("color: #34d399; font-weight: 700;")
+        self.spn_eco_fps = QSpinBox()
+        self.spn_eco_fps.setRange(5, 60)
+        self.spn_eco_fps.setSuffix(" FPS")
+        self.spn_eco_fps.setFixedWidth(76)
+        eco_r1.addWidget(self.chk_eco_fps)
+        eco_r1.addWidget(self.spn_eco_fps)
+        eco_r1.addStretch(1)
+        c_pe_l.addLayout(eco_r1)
+
+        eco_r2 = QHBoxLayout()
+        eco_r2.setSpacing(8)
+        self.chk_eco_ram = QCheckBox("Tự dọn RAM định kỳ (IL2CPP GC + Trim)")
+        lbl_eco_sec = QLabel("Mỗi:")
+        lbl_eco_sec.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.spn_eco_ram_sec = QSpinBox()
+        self.spn_eco_ram_sec.setRange(15, 600)
+        self.spn_eco_ram_sec.setSingleStep(15)
+        self.spn_eco_ram_sec.setSuffix("s")
+        self.spn_eco_ram_sec.setFixedWidth(70)
+        eco_r2.addWidget(self.chk_eco_ram)
+        eco_r2.addWidget(lbl_eco_sec)
+        eco_r2.addWidget(self.spn_eco_ram_sec)
+        eco_r2.addStretch(1)
+        c_pe_l.addLayout(eco_r2)
+        c_pe_l.addStretch(1)
+        grid.addWidget(c_pe, 1, 1)
+
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        settings_scroll.setWidget(settings_host)
+        self.main_stack.addWidget(settings_scroll)
+
+        # =====================================================================
+        # PAGE 2: NHẬT KÝ & BẮT GÓI SNOWMAN
+        # =====================================================================
+        log_page = QFrame()
+        log_page.setProperty("surface", "card")
+        log_lay = QVBoxLayout(log_page)
+        log_lay.setContentsMargins(8, 7, 8, 7)
+        log_lay.setSpacing(6)
+
+        log_nav = QHBoxLayout()
+        log_nav.setSpacing(6)
+        self.btn_tab_log = QPushButton("Nhật ký hoạt động")
         self.btn_tab_pkt = QPushButton("Bắt gói Snowman (C3:30 / C2:30 / C1:0F)")
-        self._bot_tabs = [self.btn_tab_log, self.btn_tab_pkt]
-        for i, b in enumerate(self._bot_tabs):
+        self._log_tabs = [self.btn_tab_log, self.btn_tab_pkt]
+        for i, b in enumerate(self._log_tabs):
             b.setProperty("navTab", True)
             b.setCheckable(True)
-            b.clicked.connect(lambda checked=False, idx=i: self._switch_bot_tab(idx))
-            nav.addWidget(b)
-        nav.addStretch(1)
+            b.clicked.connect(lambda checked=False, idx=i: self._switch_log_tab(idx))
+            log_nav.addWidget(b)
+        log_nav.addStretch(1)
 
         self.cmb_sniff_pid = QComboBox()
         self.cmb_sniff_pid.setMinimumWidth(190)
@@ -3295,14 +4341,13 @@ class SnowmanSantaWindow(QMainWindow):
         self.btn_clear_bottom = QPushButton("Xóa")
         self.btn_clear_bottom.setProperty("tone", "ghost")
 
-        nav.addWidget(self.cmb_sniff_pid)
-        nav.addWidget(self.btn_sniff_toggle)
-        nav.addWidget(self.btn_export_pkt)
-        nav.addWidget(self.btn_clear_bottom)
-        bot_lay.addLayout(nav)
+        log_nav.addWidget(self.cmb_sniff_pid)
+        log_nav.addWidget(self.btn_sniff_toggle)
+        log_nav.addWidget(self.btn_export_pkt)
+        log_nav.addWidget(self.btn_clear_bottom)
+        log_lay.addLayout(log_nav)
 
         self.bot_stack = QStackedWidget()
-
         self.txt_log = QPlainTextEdit()
         self.txt_log.setReadOnly(True)
         self.bot_stack.addWidget(self.txt_log)
@@ -3319,26 +4364,29 @@ class SnowmanSantaWindow(QMainWindow):
         self.tbl_pkts.setColumnWidth(3, 95)
         self.bot_stack.addWidget(self.tbl_pkts)
 
-        bot_lay.addWidget(self.bot_stack, 1)
-        vsplit.addWidget(bottom)
-        vsplit.setSizes([380, 200])
-        bl.addWidget(vsplit, 1)
+        log_lay.addWidget(self.bot_stack, 1)
+        self.main_stack.addWidget(log_page)
 
-        # Footer
+        bl.addWidget(self.main_stack, 1)
+
+        # Footer luôn hiển thị dòng log mới nhất
         footer = QFrame()
         footer.setObjectName("FooterBar")
         fl = QHBoxLayout(footer)
-        fl.setContentsMargins(14, 6, 14, 6)
-        self.lbl_footer = QLabel("Sẵn sàng • Nhấp đúp cột 'Lv / RS (Mốc)' để đặt Lv Reset riêng, hoặc 'Đích Map 62' để đặt tọa độ riêng.")
+        fl.setContentsMargins(14, 5, 14, 5)
+        self.lbl_footer = QLabel(
+            "Sẵn sàng • Nhập trực tiếp tọa độ Santa (62) & Lorencia riêng trên từng dòng Party • Chuột phải dòng Acc để gán nhanh vào PT."
+        )
         self.lbl_footer.setStyleSheet("color: #94a3b8; font-size: 11px;")
         fl.addWidget(self.lbl_footer, 1)
-        lbl_target = QLabel("Snowman 467 • Auto Reset Lorencia → Lv10 → Santa • Config: config/snowman_santa_config.json")
+        lbl_target = QLabel("Multi-Party Santa Auto • config/snowman_santa_config.json")
         lbl_target.setStyleSheet("color: #4ade80; font-size: 11px; font-weight: 700;")
         fl.addWidget(lbl_target)
 
         main_lay.addWidget(body, 1)
         main_lay.addWidget(footer)
-        self._switch_bot_tab(0)
+        self._switch_main_tab(self.TAB_OPS)
+        self._switch_log_tab(self.LOG_SUB_TEXT)
 
     def _apply_config_to_ui(self) -> None:
         self.chk_auto_ev.setChecked(bool(self.cfg.get("auto_move_ev", True)))
@@ -3390,6 +4438,24 @@ class SnowmanSantaWindow(QMainWindow):
         self.spn_eco_ram_sec.setValue(int(self.cfg.get("eco_ram_trim_sec", 60)))
 
         self._update_option_enable_states()
+        self._sync_quick_strip()
+        self._refresh_party_groups_ui()
+
+    def _sync_quick_strip(self) -> None:
+        pairs = (
+            (self.chk_quick_reset, self.chk_auto_reset.isChecked()),
+            (self.chk_quick_pt, self.chk_auto_pt.isChecked()),
+            (self.chk_quick_hold, self.chk_hold_dest.isChecked()),
+            (self.chk_quick_eco, self.chk_eco_fps.isChecked()),
+        )
+        for cb, val in pairs:
+            cb.blockSignals(True)
+            cb.setChecked(bool(val))
+            cb.blockSignals(False)
+        self.lbl_quick_defaults.setText(
+            f"Mặc định acc Tự do: Santa ({self.spn_dest_x.value()}, {self.spn_dest_y.value()}) • "
+            f"Lorencia ({self.spn_lor_x.value()}, {self.spn_lor_y.value()})"
+        )
 
     def _update_option_enable_states(self) -> None:
         is_fixed_rs = (self.cmb_rs_mode.currentIndex() == 1)
@@ -3409,111 +4475,143 @@ class SnowmanSantaWindow(QMainWindow):
     def _persist_ui_config(self) -> None:
         if self._loading_ui:
             return
-        self.cfg["auto_move_ev"] = self.chk_auto_ev.isChecked()
-        self.cfg["ev_cmd_index"] = self.cmb_ev_cmd.currentIndex()
-        self.cfg["auto_confirm_yes"] = self.chk_auto_yes.isChecked()
-        self.cfg["auto_helper_in_santa"] = self.chk_auto_helper_santa.isChecked()
-        self.cfg["retry_ms"] = self.spn_retry.value()
+        with self._cfg_lock:
+            self.cfg["auto_move_ev"] = self.chk_auto_ev.isChecked()
+            self.cfg["ev_cmd_index"] = self.cmb_ev_cmd.currentIndex()
+            self.cfg["auto_confirm_yes"] = self.chk_auto_yes.isChecked()
+            self.cfg["auto_helper_in_santa"] = self.chk_auto_helper_santa.isChecked()
+            self.cfg["retry_ms"] = self.spn_retry.value()
 
-        self.cfg["enable_santa_dest"] = self.chk_enable_dest.isChecked()
-        self.cfg["hold_santa_dest"] = self.chk_hold_dest.isChecked()
-        self.cfg["santa_dest_x"] = self.spn_dest_x.value()
-        self.cfg["santa_dest_y"] = self.spn_dest_y.value()
-        self.cfg["santa_tolerance"] = self.spn_tol.value()
+            self.cfg["enable_santa_dest"] = self.chk_enable_dest.isChecked()
+            self.cfg["hold_santa_dest"] = self.chk_hold_dest.isChecked()
+            self.cfg["santa_dest_x"] = self.spn_dest_x.value()
+            self.cfg["santa_dest_y"] = self.spn_dest_y.value()
+            self.cfg["santa_tolerance"] = self.spn_tol.value()
 
-        self.cfg["auto_reset_cycle"] = self.chk_auto_reset.isChecked()
-        self.cfg["reset_level_mode"] = "auto_table" if self.cmb_rs_mode.currentIndex() == 0 else "fixed"
-        self.cfg["reset_level"] = self.spn_rs_lv.value()
-        self.cfg["return_santa_level"] = self.spn_return_lv.value()
-        self.cfg["lorencia_x"] = self.spn_lor_x.value()
-        self.cfg["lorencia_y"] = self.spn_lor_y.value()
+            self.cfg["auto_reset_cycle"] = self.chk_auto_reset.isChecked()
+            self.cfg["reset_level_mode"] = "auto_table" if self.cmb_rs_mode.currentIndex() == 0 else "fixed"
+            self.cfg["reset_level"] = self.spn_rs_lv.value()
+            self.cfg["return_santa_level"] = self.spn_return_lv.value()
+            self.cfg["lorencia_x"] = self.spn_lor_x.value()
+            self.cfg["lorencia_y"] = self.spn_lor_y.value()
 
-        self.cfg["auto_add_point"] = self.chk_auto_point.isChecked()
-        self.cfg["min_add_points"] = self.spn_min_pts.value()
-        self.cfg["stat_mode"] = "auto_class" if self.cmb_stat_mode.currentIndex() == 0 else "custom"
-        self.cfg["stat_ratio"] = {
-            "str": self.spn_str.value(),
-            "agi": self.spn_agi.value(),
-            "vit": self.spn_vit.value(),
-            "ene": self.spn_ene.value(),
-            "cmd": self.spn_cmd.value(),
-        }
+            self.cfg["auto_add_point"] = self.chk_auto_point.isChecked()
+            self.cfg["min_add_points"] = self.spn_min_pts.value()
+            self.cfg["stat_mode"] = "auto_class" if self.cmb_stat_mode.currentIndex() == 0 else "custom"
+            self.cfg["stat_ratio"] = {
+                "str": self.spn_str.value(),
+                "agi": self.spn_agi.value(),
+                "vit": self.spn_vit.value(),
+                "ene": self.spn_ene.value(),
+                "cmd": self.spn_cmd.value(),
+            }
 
-        self.cfg["auto_pt_enabled"] = self.chk_auto_pt.isChecked()
-        self.cfg["auto_pt_scope"] = str(self.cmb_pt_scope.currentData() or "santa_only")
-        self.cfg["auto_pt_leader"] = str(self.cmb_pt_leader.currentData() or "")
-        self.cfg["auto_pt_max_dist"] = self.spn_pt_dist.value()
-        self.cfg["auto_pt_only_own"] = self.chk_pt_only_own.isChecked()
+            self.cfg["auto_pt_enabled"] = self.chk_auto_pt.isChecked()
+            self.cfg["auto_pt_scope"] = str(self.cmb_pt_scope.currentData() or "santa_only")
+            self.cfg["auto_pt_leader"] = str(self.cmb_pt_leader.currentData() or "")
+            self.cfg["auto_pt_max_dist"] = self.spn_pt_dist.value()
+            self.cfg["auto_pt_only_own"] = self.chk_pt_only_own.isChecked()
 
-        self.cfg["eco_fps_enabled"] = self.chk_eco_fps.isChecked()
-        self.cfg["eco_fps_limit"] = self.spn_eco_fps.value()
-        self.cfg["eco_ram_trim_enabled"] = self.chk_eco_ram.isChecked()
-        self.cfg["eco_ram_trim_sec"] = self.spn_eco_ram_sec.value()
+            self.cfg["eco_fps_enabled"] = self.chk_eco_fps.isChecked()
+            self.cfg["eco_fps_limit"] = self.spn_eco_fps.value()
+            self.cfg["eco_ram_trim_enabled"] = self.chk_eco_ram.isChecked()
+            self.cfg["eco_ram_trim_sec"] = self.spn_eco_ram_sec.value()
+            save_santa_config(self.cfg)
 
         self._update_option_enable_states()
-        save_santa_config(self.cfg)
+        self._sync_quick_strip()
         self._refresh_dest_column()
         self._refresh_lv_rs_column()
+        self._refresh_party_groups_ui()
 
-    def _get_dest_for_char(self, char_name: str) -> Tuple[int, int, bool]:
-        per = self.cfg.get("per_account_dest") or {}
-        if char_name and char_name in per and isinstance(per[char_name], dict):
-            return int(per[char_name].get("x", 205)), int(per[char_name].get("y", 25)), True
-        return int(self.cfg.get("santa_dest_x", 205)), int(self.cfg.get("santa_dest_y", 25)), False
+    def _get_party_groups(self) -> List[Dict[str, Any]]:
+        with self._cfg_lock:
+            return [
+                {**g, "members": list(g.get("members") or [])}
+                for g in (self.cfg.get("party_groups") or [])
+            ]
+
+    def _save_party_groups(self, groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        with self._cfg_lock:
+            norm = normalize_party_groups(
+                groups,
+                default_santa_x=int(self.cfg.get("santa_dest_x", 205)),
+                default_santa_y=int(self.cfg.get("santa_dest_y", 25)),
+                default_lor_x=int(self.cfg.get("lorencia_x", 70)),
+                default_lor_y=int(self.cfg.get("lorencia_y", 147)),
+            )
+            self.cfg["party_groups"] = norm
+            save_santa_config(self.cfg)
+        self._refresh_party_groups_ui()
+        self._refresh_dest_column()
+        return norm
+
+    def _get_dest_for_char(self, char_name: str) -> Tuple[int, int, str, Optional[Dict[str, Any]]]:
+        with self._cfg_lock:
+            return resolve_char_santa_dest(char_name, self.cfg)
 
     def _get_custom_reset_lv_for_char(self, char_name: str) -> Optional[int]:
-        per = self.cfg.get("per_account_reset_level") or {}
-        if char_name and char_name in per:
-            try:
-                val = int(per[char_name])
-                if val > 0:
-                    return val
-            except Exception:
-                pass
-        return None
+        with self._cfg_lock:
+            per = self.cfg.get("per_account_reset_level") or {}
+            if char_name and char_name in per:
+                try:
+                    val = int(per[char_name])
+                    if val > 0:
+                        return val
+                except Exception:
+                    pass
+            return None
 
     def _build_worker_options(self, char_name: str) -> Dict[str, Any]:
-        dx, dy, _ = self._get_dest_for_char(char_name)
-        custom_rs_lv = self._get_custom_reset_lv_for_char(char_name)
-        ev_cmd = "/m ev" if int(self.cfg.get("ev_cmd_index", 0)) == 0 else "/m evm"
-        return {
-            "auto_move_ev": bool(self.cfg.get("auto_move_ev", True)),
-            "ev_cmd": ev_cmd,
-            "auto_confirm_yes": bool(self.cfg.get("auto_confirm_yes", True)),
-            "auto_helper_in_santa": bool(self.cfg.get("auto_helper_in_santa", True)),
-            "retry_ms": int(self.cfg.get("retry_ms", 1200)),
-            "enable_santa_dest": bool(self.cfg.get("enable_santa_dest", True)),
-            "hold_santa_dest": bool(self.cfg.get("hold_santa_dest", True)),
-            "santa_dest_x": dx,
-            "santa_dest_y": dy,
-            "santa_tolerance": int(self.cfg.get("santa_tolerance", 2)),
-            "auto_reset_cycle": bool(self.cfg.get("auto_reset_cycle", True)),
-            "reset_level_mode": str(self.cfg.get("reset_level_mode", "auto_table")),
-            "reset_level": int(self.cfg.get("reset_level", 400)),
-            "custom_reset_level": custom_rs_lv,
-            "return_santa_level": int(self.cfg.get("return_santa_level", 10)),
-            "lorencia_x": int(self.cfg.get("lorencia_x", 70)),
-            "lorencia_y": int(self.cfg.get("lorencia_y", 147)),
-            "lorencia_tolerance": int(self.cfg.get("lorencia_tolerance", 3)),
-            "auto_add_point": bool(self.cfg.get("auto_add_point", True)),
-            "min_add_points": int(self.cfg.get("min_add_points", 5)),
-            "stat_mode": str(self.cfg.get("stat_mode", "auto_class")),
-            "stat_ratio": dict(self.cfg.get("stat_ratio") or DEFAULT_CONFIG["stat_ratio"]),
-            "auto_pt_enabled": bool(self.cfg.get("auto_pt_enabled", True)),
-            "auto_pt_scope": str(self.cfg.get("auto_pt_scope", "santa_only")),
-            "auto_pt_leader": str(self.cfg.get("auto_pt_leader", "")),
-            "auto_pt_only_own": bool(self.cfg.get("auto_pt_only_own", True)),
-            "auto_pt_max_dist": int(self.cfg.get("auto_pt_max_dist", 16)),
-            "eco_fps_enabled": bool(self.cfg.get("eco_fps_enabled", True)),
-            "eco_fps_limit": int(self.cfg.get("eco_fps_limit", 15)),
-            "eco_ram_trim_enabled": bool(self.cfg.get("eco_ram_trim_enabled", True)),
-            "eco_ram_trim_sec": int(self.cfg.get("eco_ram_trim_sec", 60)),
-            "managed_names": [
+        with self._cfg_lock:
+            dx, dy, _, _ = resolve_char_santa_dest(char_name, self.cfg)
+            lx, ly, _, _ = resolve_char_lorencia_dest(char_name, self.cfg)
+            custom_rs_lv = self._get_custom_reset_lv_for_char(char_name)
+            ev_cmd = "/m ev" if int(self.cfg.get("ev_cmd_index", 0)) == 0 else "/m evm"
+            party_groups_copy = [
+                {**g, "members": list(g.get("members") or [])}
+                for g in (self.cfg.get("party_groups") or [])
+            ]
+            managed_names = [
                 str(c.get("player", "") or "").strip()
                 for c in self._client_rows.values()
                 if c.get("ok") and str(c.get("player", "") or "").strip()
-            ],
-        }
+            ]
+            return {
+                "auto_move_ev": bool(self.cfg.get("auto_move_ev", True)),
+                "ev_cmd": ev_cmd,
+                "auto_confirm_yes": bool(self.cfg.get("auto_confirm_yes", True)),
+                "auto_helper_in_santa": bool(self.cfg.get("auto_helper_in_santa", True)),
+                "retry_ms": int(self.cfg.get("retry_ms", 1200)),
+                "enable_santa_dest": bool(self.cfg.get("enable_santa_dest", True)),
+                "hold_santa_dest": bool(self.cfg.get("hold_santa_dest", True)),
+                "santa_dest_x": dx,
+                "santa_dest_y": dy,
+                "santa_tolerance": int(self.cfg.get("santa_tolerance", 2)),
+                "auto_reset_cycle": bool(self.cfg.get("auto_reset_cycle", True)),
+                "reset_level_mode": str(self.cfg.get("reset_level_mode", "auto_table")),
+                "reset_level": int(self.cfg.get("reset_level", 400)),
+                "custom_reset_level": custom_rs_lv,
+                "return_santa_level": int(self.cfg.get("return_santa_level", 10)),
+                "lorencia_x": lx,
+                "lorencia_y": ly,
+                "lorencia_tolerance": int(self.cfg.get("lorencia_tolerance", 3)),
+                "auto_add_point": bool(self.cfg.get("auto_add_point", True)),
+                "min_add_points": int(self.cfg.get("min_add_points", 5)),
+                "stat_mode": str(self.cfg.get("stat_mode", "auto_class")),
+                "stat_ratio": dict(self.cfg.get("stat_ratio") or DEFAULT_CONFIG["stat_ratio"]),
+                "auto_pt_enabled": bool(self.cfg.get("auto_pt_enabled", True)),
+                "auto_pt_scope": str(self.cfg.get("auto_pt_scope", "santa_only")),
+                "auto_pt_leader": str(self.cfg.get("auto_pt_leader", "")),
+                "auto_pt_only_own": bool(self.cfg.get("auto_pt_only_own", True)),
+                "auto_pt_max_dist": int(self.cfg.get("auto_pt_max_dist", 16)),
+                "party_groups": party_groups_copy,
+                "eco_fps_enabled": bool(self.cfg.get("eco_fps_enabled", True)),
+                "eco_fps_limit": int(self.cfg.get("eco_fps_limit", 15)),
+                "eco_ram_trim_enabled": bool(self.cfg.get("eco_ram_trim_enabled", True)),
+                "eco_ram_trim_sec": int(self.cfg.get("eco_ram_trim_sec", 60)),
+                "managed_names": managed_names,
+            }
 
     def _connect_signals(self) -> None:
         self.manager.clients_updated.connect(self._on_clients_updated)
@@ -3569,22 +4667,49 @@ class SnowmanSantaWindow(QMainWindow):
         ):
             w.valueChanged.connect(self._persist_ui_config)
 
+        self.btn_auto_split_pt.clicked.connect(self._on_auto_split_parties)
         self.btn_pt_now.clicked.connect(self._on_sync_party_now)
         self.btn_trim_ram_now.clicked.connect(self._on_trim_ram_now)
+        self.btn_open_settings.clicked.connect(lambda: self._switch_main_tab(self.TAB_SETTINGS))
+        self.cmb_filter_pt.currentIndexChanged.connect(self._apply_party_filter)
+
+        # Đồng bộ 2 chiều thanh bật/tắt nhanh ở Tab Điều hành <-> Cài đặt chi tiết
+        self.chk_quick_reset.toggled.connect(lambda v: self.chk_auto_reset.setChecked(v))
+        self.chk_quick_pt.toggled.connect(lambda v: self.chk_auto_pt.setChecked(v))
+        self.chk_quick_hold.toggled.connect(lambda v: self.chk_hold_dest.setChecked(v))
+        self.chk_quick_eco.toggled.connect(lambda v: self.chk_eco_fps.setChecked(v))
+
+        self.btn_pt_add.clicked.connect(lambda: self._on_add_party_group())
+        self.btn_pt_edit.clicked.connect(lambda: self._on_edit_party_group())
+        self.btn_pt_del.clicked.connect(self._on_delete_party_group)
+        self.btn_pt_assign_checked.clicked.connect(self._on_assign_checked_to_party)
+        self.btn_pt_start_group.clicked.connect(lambda: self._on_start_party_group())
+        self.btn_pt_stop_group.clicked.connect(lambda: self._on_stop_party_group())
+        self.tbl_parties.cellDoubleClicked.connect(self._on_party_table_double_click)
 
         self.btn_grab_pos.clicked.connect(lambda: self._on_grab_selected_pos("santa"))
         self.btn_grab_lor.clicked.connect(lambda: self._on_grab_selected_pos("lorencia"))
         self.btn_set_acc_dest.clicked.connect(self._on_edit_account_dest)
         self.btn_set_acc_rs_lv.clicked.connect(self._on_edit_account_reset_level)
         self.tbl_accs.cellDoubleClicked.connect(self._on_table_double_click)
+        self.tbl_accs.customContextMenuRequested.connect(self._on_accounts_context_menu)
 
         self.btn_sniff_toggle.clicked.connect(self._on_toggle_sniffer)
         self.btn_export_pkt.clicked.connect(self._on_export_packets)
         self.btn_clear_bottom.clicked.connect(self._on_clear_bottom)
 
-    def _switch_bot_tab(self, index: int) -> None:
+    def _switch_main_tab(self, index: int) -> None:
+        self.main_stack.setCurrentIndex(index)
+        for i, b in enumerate(self._main_tabs):
+            active = i == index
+            b.setChecked(active)
+            b.setProperty("active", active)
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def _switch_log_tab(self, index: int) -> None:
         self.bot_stack.setCurrentIndex(index)
-        for i, b in enumerate(self._bot_tabs):
+        for i, b in enumerate(self._log_tabs):
             active = i == index
             b.setChecked(active)
             b.setProperty("active", active)
@@ -3640,13 +4765,33 @@ class SnowmanSantaWindow(QMainWindow):
                     else "Đang dùng mốc Reset chung (nhấp đúp để đặt Lv Reset riêng cho acc này)"
                 )
 
-    def _fmt_dest_cell(self, char_name: str) -> tuple[str, QColor]:
+    def _fmt_party_group_cell(self, char_name: str) -> tuple[str, QColor, str]:
+        grp = find_party_group_for_char(self._get_party_groups(), char_name)
+        if grp is None:
+            return "Tự do", QColor("#64748b"), "Chưa gán nhóm Party cố định (nhấp đúp hoặc chuột phải để gán vào 1 Party)"
+        gname = str(grp.get("name", "Party"))
+        gcol = QColor(str(grp.get("color", "#38bdf8")))
+        lead = str(grp.get("leader", "") or "").strip()
+        is_lead_tag = " ★" if (lead and lead.lower() == char_name.strip().lower()) else ""
+        lor_tip = (
+            f" • Bãi Lor riêng: ({grp.get('lor_x')}, {grp.get('lor_y')})"
+            if grp.get("use_custom_lor")
+            else " • Bãi Lor: chung"
+        )
+        tip = f"Nhóm {gname} • Đích Santa (62): ({grp.get('santa_x')}, {grp.get('santa_y')}){lor_tip} (nhấp đúp để đổi nhóm)"
+        return f"● {gname}{is_lead_tag}", gcol, tip
+
+    def _fmt_dest_cell(self, char_name: str) -> tuple[str, QColor, str]:
         if not self.chk_enable_dest.isChecked():
-            return "Tắt", QColor("#64748b")
-        dx, dy, is_custom = self._get_dest_for_char(char_name)
-        if is_custom:
-            return f"Riêng ({dx}, {dy})", QColor("#c084fc")
-        return f"Chung ({dx}, {dy})", QColor("#38bdf8")
+            return "Tắt", QColor("#64748b"), "Đang tắt di chuyển tọa độ đích Map 62"
+        dx, dy, src, grp = self._get_dest_for_char(char_name)
+        if src == "custom":
+            return f"Riêng ({dx}, {dy})", QColor("#c084fc"), f"Tọa độ ghi đè riêng cho {char_name} (nhấp đúp để sửa/xóa)"
+        if src == "party" and grp is not None:
+            gname = str(grp.get("name", "PT"))
+            gcol = QColor(str(grp.get("color", "#38bdf8")))
+            return f"{gname} ({dx}, {dy})", gcol, f"Tọa độ theo nhóm {gname} (nhấp đúp để đặt tọa độ riêng cho acc này)"
+        return f"Chung ({dx}, {dy})", QColor("#38bdf8"), "Tọa độ chung mặc định (nhấp đúp để đặt tọa độ riêng)"
 
     def _fmt_star_cell(self, snap: Dict[str, Any]) -> tuple[str, QColor]:
         raw = snap.get("starCount", -1)
@@ -3682,11 +4827,694 @@ class SnowmanSantaWindow(QMainWindow):
                 continue
             c = self._client_rows.get(pid, {})
             pname = str(c.get("player", "")) if c.get("ok") else ""
-            txt, col = self._fmt_dest_cell(pname)
-            it = self.tbl_accs.item(row_idx, 10)
+
+            grp_txt, grp_col, grp_tip = self._fmt_party_group_cell(pname)
+            it_grp = self.tbl_accs.item(row_idx, 7)
+            if it_grp:
+                it_grp.setText(grp_txt)
+                it_grp.setForeground(grp_col)
+                it_grp.setToolTip(grp_tip)
+
+            dest_txt, dest_col, dest_tip = self._fmt_dest_cell(pname)
+            it_dest = self.tbl_accs.item(row_idx, 11)
+            if it_dest:
+                it_dest.setText(dest_txt)
+                it_dest.setForeground(dest_col)
+                it_dest.setToolTip(dest_tip)
+
+    def _pids_for_party_group(self, group_id: str) -> List[int]:
+        groups = self._get_party_groups()
+        grp = next((g for g in groups if g.get("id") == group_id), None)
+        if grp is None:
+            return []
+        mlow = {str(m).strip().lower() for m in (grp.get("members") or []) if str(m).strip()}
+        if not mlow:
+            return []
+        with self._cfg_lock:
+            return sorted(
+                pid
+                for pid, c in self._client_rows.items()
+                if c.get("ok") and str(c.get("player", "") or "").strip().lower() in mlow
+            )
+
+    def _refresh_party_filter_combo(self, groups: List[Dict[str, Any]]) -> None:
+        cur_data = self.cmb_filter_pt.currentData() or "__all__"
+        with self._cfg_lock:
+            total_acc = len(self._client_rows)
+        assigned_low = {
+            str(m).strip().lower()
+            for g in groups
+            for m in (g.get("members") or [])
+            if str(m).strip()
+        }
+        with self._cfg_lock:
+            free_cnt = sum(
+                1
+                for c in self._client_rows.values()
+                if not c.get("ok") or str(c.get("player", "") or "").strip().lower() not in assigned_low
+            )
+
+        self.cmb_filter_pt.blockSignals(True)
+        self.cmb_filter_pt.clear()
+        self.cmb_filter_pt.addItem(f"Tất cả ({total_acc})", "__all__")
+        for g in groups:
+            gid = str(g["id"])
+            onl = len(self._pids_for_party_group(gid))
+            self.cmb_filter_pt.addItem(f"● {g['name']} ({onl} onl)", gid)
+        self.cmb_filter_pt.addItem(f"Tự do ({free_cnt})", "__free__")
+        idx = self.cmb_filter_pt.findData(cur_data)
+        self.cmb_filter_pt.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cmb_filter_pt.blockSignals(False)
+        self._apply_party_filter()
+
+    def _apply_party_filter(self) -> None:
+        flt = str(self.cmb_filter_pt.currentData() or "__all__")
+        groups = self._get_party_groups()
+        for r in range(self.tbl_accs.rowCount()):
+            if flt == "__all__":
+                self.tbl_accs.setRowHidden(r, False)
+                continue
+            it = self.tbl_accs.item(r, 0)
+            pid = int(it.data(Qt.UserRole) or 0) if it else 0
+            c = self._client_rows.get(pid, {})
+            pname = str(c.get("player", "") or "").strip() if c.get("ok") else ""
+            grp = find_party_group_for_char(groups, pname) if pname else None
+            if flt == "__free__":
+                show = (grp is None)
+            else:
+                show = (grp is not None and grp.get("id") == flt)
+            self.tbl_accs.setRowHidden(r, not show)
+
+    def _on_inline_party_santa_changed(self, group_id: str, x: int, y: int) -> None:
+        nx, ny = _clamp_coord(x, 205), _clamp_coord(y, 25)
+        changed = False
+        with self._cfg_lock:
+            for g in (self.cfg.get("party_groups") or []):
+                if g.get("id") == group_id:
+                    if int(g.get("santa_x", -1)) != nx or int(g.get("santa_y", -1)) != ny:
+                        g["santa_x"] = nx
+                        g["santa_y"] = ny
+                        changed = True
+                    break
+            if changed:
+                save_santa_config(self.cfg)
+        if changed:
+            self._refresh_dest_column()
+
+    def _on_inline_party_lor_changed(self, group_id: str, use_custom: bool, x: int, y: int) -> None:
+        nx, ny = _clamp_coord(x, 70), _clamp_coord(y, 147)
+        changed = False
+        with self._cfg_lock:
+            for g in (self.cfg.get("party_groups") or []):
+                if g.get("id") == group_id:
+                    if (
+                        bool(g.get("use_custom_lor", False)) != bool(use_custom)
+                        or int(g.get("lor_x", -1)) != nx
+                        or int(g.get("lor_y", -1)) != ny
+                    ):
+                        g["use_custom_lor"] = bool(use_custom)
+                        g["lor_x"] = nx
+                        g["lor_y"] = ny
+                        changed = True
+                    break
+            if changed:
+                save_santa_config(self.cfg)
+        if changed:
+            self._refresh_dest_column()
+
+    def _on_inline_party_leader_changed(self, group_id: str, leader_name: str) -> None:
+        lead = str(leader_name or "").strip()
+        changed = False
+        with self._cfg_lock:
+            for g in (self.cfg.get("party_groups") or []):
+                if g.get("id") == group_id:
+                    if str(g.get("leader", "") or "").strip() != lead:
+                        g["leader"] = lead
+                        changed = True
+                    break
+            if changed:
+                save_santa_config(self.cfg)
+        if changed:
+            self._refresh_dest_column()
+
+    def _on_party_table_double_click(self, row: int, col: int) -> None:
+        # Chỉ mở hộp thoại chỉnh sửa khi nhấp đúp vào tên PT (0) hoặc danh sách thành viên (4)
+        if col in (0, 4):
+            self._on_edit_party_group()
+
+    def _refresh_party_groups_ui(self) -> None:
+        groups = self._get_party_groups()
+        n = len(groups)
+        self.lbl_party_section_title.setText(f"NHÓM PARTY & TỌA ĐỘ RIÊNG ({n})")
+        self.btn_nav_ops.setText(f"Điều hành & Nhiều Party ({n} PT)")
+        self.lbl_party_empty_hint.setVisible(n == 0)
+
+        prev_sel_id = self._selected_party_group_id()
+        with self._cfg_lock:
+            online_names_low = {
+                str(c.get("player", "") or "").strip().lower()
+                for c in self._client_rows.values()
+                if c.get("ok") and str(c.get("player", "") or "").strip()
+            }
+
+        self.tbl_parties.setRowCount(0)
+        sel_row = -1
+        for r_idx, g in enumerate(groups):
+            gid = str(g["id"])
+            if gid == prev_sel_id:
+                sel_row = r_idx
+            self.tbl_parties.insertRow(r_idx)
+            self.tbl_parties.setRowHeight(r_idx, 40)
+
+            # Col 0: Tên nhóm + màu
+            gcol = QColor(str(g.get("color", "#38bdf8")))
+            it_name = QTableWidgetItem(f"● {g['name']}")
+            it_name.setForeground(gcol)
+            it_name.setData(Qt.UserRole, gid)
+            it_name.setToolTip("Nhấp đúp để đổi tên, màu hoặc chọn thành viên")
+            self.tbl_parties.setItem(r_idx, 0, it_name)
+
+            # Col 1: Tọa độ Map Santa (62) — Sửa trực tiếp inline + nút Lấy!
+            w_santa = QWidget()
+            ls = QHBoxLayout(w_santa)
+            ls.setContentsMargins(4, 2, 4, 2)
+            ls.setSpacing(4)
+            lbl_sx = QLabel("X")
+            lbl_sx.setStyleSheet("color: #94a3b8; font-size: 10.5px; font-weight: 700;")
+            spn_sx = QSpinBox()
+            spn_sx.setRange(0, 255)
+            spn_sx.setValue(_clamp_coord(g.get("santa_x", 205), 205))
+            spn_sx.setFixedWidth(54)
+            lbl_sy = QLabel("Y")
+            lbl_sy.setStyleSheet("color: #94a3b8; font-size: 10.5px; font-weight: 700;")
+            spn_sy = QSpinBox()
+            spn_sy.setRange(0, 255)
+            spn_sy.setValue(_clamp_coord(g.get("santa_y", 25), 25))
+            spn_sy.setFixedWidth(54)
+            btn_grab = QPushButton("Lấy")
+            btn_grab.setProperty("tone", "primary")
+            btn_grab.setProperty("compact", True)
+            btn_grab.setFixedWidth(40)
+            btn_grab.setToolTip("Lấy tọa độ Map 62 từ Acc đang chọn (hoặc thành viên của PT đang ở Map 62)")
+            spn_sx.valueChanged.connect(
+                lambda val, g_id=gid, sy=spn_sy: self._on_inline_party_santa_changed(g_id, val, sy.value())
+            )
+            spn_sy.valueChanged.connect(
+                lambda val, g_id=gid, sx=spn_sx: self._on_inline_party_santa_changed(g_id, sx.value(), val)
+            )
+            btn_grab.clicked.connect(
+                lambda checked=False, g_id=gid, sx=spn_sx, sy=spn_sy: self._on_grab_santa_for_party(g_id, sx, sy)
+            )
+            ls.addWidget(lbl_sx)
+            ls.addWidget(spn_sx)
+            ls.addWidget(lbl_sy)
+            ls.addWidget(spn_sy)
+            ls.addWidget(btn_grab)
+            self.tbl_parties.setCellWidget(r_idx, 1, w_santa)
+
+            # Col 2: Bãi Lorencia (Map 0) riêng — Toggle + X/Y inline
+            w_lor = QWidget()
+            ll = QHBoxLayout(w_lor)
+            ll.setContentsMargins(4, 2, 4, 2)
+            ll.setSpacing(4)
+            chk_lor = QCheckBox("Riêng")
+            chk_lor.setChecked(bool(g.get("use_custom_lor", False)))
+            chk_lor.setToolTip("Bật để dùng bãi Lorencia (Map 0) riêng cho Party này")
+            spn_lx = QSpinBox()
+            spn_lx.setRange(0, 255)
+            spn_lx.setValue(_clamp_coord(g.get("lor_x", 70), 70))
+            spn_lx.setFixedWidth(52)
+            spn_lx.setEnabled(chk_lor.isChecked())
+            spn_ly = QSpinBox()
+            spn_ly.setRange(0, 255)
+            spn_ly.setValue(_clamp_coord(g.get("lor_y", 147), 147))
+            spn_ly.setFixedWidth(52)
+            spn_ly.setEnabled(chk_lor.isChecked())
+
+            def _bind_lor(g_id=gid, ck=chk_lor, lx=spn_lx, ly=spn_ly):
+                def _on_toggle(checked: bool):
+                    lx.setEnabled(checked)
+                    ly.setEnabled(checked)
+                    self._on_inline_party_lor_changed(g_id, checked, lx.value(), ly.value())
+
+                ck.toggled.connect(_on_toggle)
+                lx.valueChanged.connect(lambda v: self._on_inline_party_lor_changed(g_id, ck.isChecked(), v, ly.value()))
+                ly.valueChanged.connect(lambda v: self._on_inline_party_lor_changed(g_id, ck.isChecked(), lx.value(), v))
+
+            _bind_lor()
+            ll.addWidget(chk_lor)
+            ll.addWidget(spn_lx)
+            ll.addWidget(spn_ly)
+            self.tbl_parties.setCellWidget(r_idx, 2, w_lor)
+
+            # Col 3: Chủ PT inline ComboBox
+            members = list(g.get("members") or [])
+            cmb_lead = QComboBox()
+            cmb_lead.addItem("Tự động", "")
+            for nm in members:
+                cmb_lead.addItem(f"★ {nm}", nm)
+            cur_lead = str(g.get("leader", "") or "").strip()
+            l_idx = cmb_lead.findData(cur_lead)
+            cmb_lead.setCurrentIndex(l_idx if l_idx >= 0 else 0)
+            cmb_lead.currentIndexChanged.connect(
+                lambda _i, g_id=gid, cb=cmb_lead: self._on_inline_party_leader_changed(g_id, str(cb.currentData() or ""))
+            )
+            self.tbl_parties.setCellWidget(r_idx, 3, cmb_lead)
+
+            # Col 4: Thành viên
+            onl_cnt = sum(1 for m in members if m.strip().lower() in online_names_low)
+            mem_preview = ", ".join(members) if members else "(chưa có thành viên — nhấp đúp để chọn)"
+            it_mem = QTableWidgetItem(f"[{len(members)}/5 • {onl_cnt} onl]  {mem_preview}")
+            it_mem.setForeground(
+                QColor("#f87171") if len(members) > 5 else (QColor("#e2e8f0") if members else QColor("#64748b"))
+            )
+            it_mem.setToolTip(f"{mem_preview}\n(Nhấp đúp để thêm/bớt thành viên)")
+            self.tbl_parties.setItem(r_idx, 4, it_mem)
+
+            # Col 5: Nút Chọn + Chạy/Dừng PT
+            grp_pids = self._pids_for_party_group(gid)
+            any_running = any(self.manager.is_running(p) for p in grp_pids)
+            w_act = QWidget()
+            la = QHBoxLayout(w_act)
+            la.setContentsMargins(4, 2, 4, 2)
+            la.setSpacing(4)
+            btn_sel = QPushButton("Chọn")
+            btn_sel.setProperty("compact", True)
+            btn_sel.setToolTip("Tích chọn các tài khoản thuộc Party này ở bảng trên")
+            btn_sel.clicked.connect(lambda checked=False, g_id=gid: self._on_select_party_members(g_id))
+            btn_run = QPushButton("Dừng PT" if any_running else "Chạy PT")
+            btn_run.setObjectName("btnPartyRun")
+            btn_run.setProperty("tone", "danger" if any_running else "success")
+            btn_run.setProperty("compact", True)
+            btn_run.setEnabled(len(grp_pids) > 0)
+            btn_run.clicked.connect(lambda checked=False, g_id=gid: self._on_toggle_party_group_run(g_id))
+            la.addWidget(btn_sel)
+            la.addWidget(btn_run, 1)
+            self.tbl_parties.setCellWidget(r_idx, 5, w_act)
+
+        if sel_row >= 0:
+            self.tbl_parties.selectRow(sel_row)
+        elif self.tbl_parties.rowCount() > 0:
+            self.tbl_parties.selectRow(0)
+
+        self._refresh_party_filter_combo(groups)
+
+    def _refresh_party_run_buttons(self) -> None:
+        for r_idx in range(self.tbl_parties.rowCount()):
+            it = self.tbl_parties.item(r_idx, 0)
+            cell = self.tbl_parties.cellWidget(r_idx, 5)
+            btn = cell.findChild(QPushButton, "btnPartyRun") if cell is not None else None
+            if not it or not isinstance(btn, QPushButton):
+                continue
+            gid = str(it.data(Qt.UserRole) or "")
+            grp_pids = self._pids_for_party_group(gid)
+            any_running = any(self.manager.is_running(p) for p in grp_pids)
+            want_txt = "Dừng PT" if any_running else "Chạy PT"
+            want_tone = "danger" if any_running else "success"
+            btn.setEnabled(len(grp_pids) > 0)
+            if btn.text() != want_txt or btn.property("tone") != want_tone:
+                btn.setText(want_txt)
+                btn.setProperty("tone", want_tone)
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+
+    def _selected_party_group_id(self) -> str:
+        row = self.tbl_parties.currentRow()
+        if row < 0 or row >= self.tbl_parties.rowCount():
+            return ""
+        it = self.tbl_parties.item(row, 0)
+        return str(it.data(Qt.UserRole) or "") if it else ""
+
+    def _assign_chars_to_group(self, char_names: List[str], target_gid: str, clear_per_acc: bool = True) -> None:
+        clean = [str(n or "").strip() for n in char_names if str(n or "").strip()]
+        if not clean:
+            return
+        clean_low = {n.lower() for n in clean}
+        groups = self._get_party_groups()
+
+        # Gỡ khỏi mọi nhóm cũ trước
+        for g in groups:
+            g["members"] = [m for m in (g.get("members") or []) if m.strip().lower() not in clean_low]
+            if str(g.get("leader", "")).strip().lower() in clean_low:
+                g["leader"] = ""
+
+        target_grp = None
+        if target_gid:
+            for g in groups:
+                if g.get("id") == target_gid:
+                    target_grp = g
+                    for nm in clean:
+                        if nm.lower() not in {m.lower() for m in g["members"]}:
+                            g["members"].append(nm)
+                    break
+
+        if clear_per_acc and target_grp is not None:
+            with self._cfg_lock:
+                per = self.cfg.setdefault("per_account_dest", {})
+                for k in list(per.keys()):
+                    if str(k).strip().lower() in clean_low:
+                        per.pop(k, None)
+
+        self._save_party_groups(groups)
+        if target_grp is not None:
+            self._append_log(
+                f"[MultiPT] Đã gán {len(clean)} acc ({', '.join(clean)}) → {target_grp['name']} "
+                f"[Santa ({target_grp['santa_x']},{target_grp['santa_y']})].",
+                "ok",
+            )
+        else:
+            self._append_log(f"[MultiPT] Đã chuyển {len(clean)} acc ({', '.join(clean)}) về chế độ Tự do.", "info")
+
+    def _on_add_party_group(self, prefill_members: Optional[List[str]] = None) -> None:
+        groups = self._get_party_groups()
+        with self._cfg_lock:
+            sx = int(self.cfg.get("santa_dest_x", 205))
+            sy = int(self.cfg.get("santa_dest_y", 25))
+            lx = int(self.cfg.get("lorencia_x", 70))
+            ly = int(self.cfg.get("lorencia_y", 147))
+            live_copy = dict(self._client_rows)
+
+        # Nếu đang chọn 1 acc đang ở Map 62, gợi ý luôn tọa độ của acc đó
+        sel_pid = self._selected_row_pid()
+        sel_c = live_copy.get(sel_pid) if sel_pid else None
+        if sel_c and sel_c.get("ok") and int(sel_c.get("mapId", -1)) == SANTA_TOWN_MAP:
+            cx, cy = int(sel_c.get("x", -1)), int(sel_c.get("y", -1))
+            if 0 <= cx <= 255 and 0 <= cy <= 255:
+                sx, sy = cx, cy
+
+        template = None
+        if prefill_members:
+            template = {
+                "id": "",
+                "name": f"Party {len(groups) + 1}",
+                "leader": "",
+                "santa_x": sx,
+                "santa_y": sy,
+                "use_custom_lor": False,
+                "lor_x": lx,
+                "lor_y": ly,
+                "members": list(prefill_members),
+                "color": PARTY_GROUP_COLORS[len(groups) % len(PARTY_GROUP_COLORS)],
+            }
+
+        dlg = PartyGroupDialog(template, groups, live_copy, sx, sy, lx, ly, self)
+        if dlg.exec() == QDialog.Accepted:
+            new_grp = dlg.result_group()
+            new_low = {m.strip().lower() for m in new_grp["members"]}
+            for g in groups:
+                g["members"] = [m for m in g["members"] if m.strip().lower() not in new_low]
+            groups.append(new_grp)
+            if dlg.should_clear_per_acc_dest() and new_low:
+                with self._cfg_lock:
+                    per = self.cfg.setdefault("per_account_dest", {})
+                    for k in list(per.keys()):
+                        if str(k).strip().lower() in new_low:
+                            per.pop(k, None)
+            self._save_party_groups(groups)
+            self._switch_main_tab(self.TAB_OPS)
+            self._append_log(
+                f"[MultiPT] Đã tạo {new_grp['name']} • Santa ({new_grp['santa_x']},{new_grp['santa_y']}) • {len(new_grp['members'])} thành viên.",
+                "ok",
+            )
+
+    def _on_edit_party_group(self, group_id: Optional[str] = None) -> None:
+        gid = group_id or self._selected_party_group_id()
+        groups = self._get_party_groups()
+        target = next((g for g in groups if g.get("id") == gid), None)
+        if target is None:
+            QMessageBox.information(self, "Chọn Party", "Hãy chọn 1 nhóm Party trong bảng bên dưới để chỉnh sửa.")
+            return
+        with self._cfg_lock:
+            sx = int(self.cfg.get("santa_dest_x", 205))
+            sy = int(self.cfg.get("santa_dest_y", 25))
+            lx = int(self.cfg.get("lorencia_x", 70))
+            ly = int(self.cfg.get("lorencia_y", 147))
+            live_copy = dict(self._client_rows)
+
+        dlg = PartyGroupDialog(target, groups, live_copy, sx, sy, lx, ly, self)
+        if dlg.exec() == QDialog.Accepted:
+            updated = dlg.result_group()
+            upd_low = {m.strip().lower() for m in updated["members"]}
+            new_list: List[Dict[str, Any]] = []
+            for g in groups:
+                if g.get("id") == gid:
+                    new_list.append(updated)
+                else:
+                    g["members"] = [m for m in g["members"] if m.strip().lower() not in upd_low]
+                    new_list.append(g)
+            if dlg.should_clear_per_acc_dest() and upd_low:
+                with self._cfg_lock:
+                    per = self.cfg.setdefault("per_account_dest", {})
+                    for k in list(per.keys()):
+                        if str(k).strip().lower() in upd_low:
+                            per.pop(k, None)
+            self._save_party_groups(new_list)
+            self._append_log(
+                f"[MultiPT] Đã cập nhật {updated['name']} • Santa ({updated['santa_x']},{updated['santa_y']}) • {len(updated['members'])} thành viên.",
+                "ok",
+            )
+
+    def _on_delete_party_group(self) -> None:
+        gid = self._selected_party_group_id()
+        groups = self._get_party_groups()
+        target = next((g for g in groups if g.get("id") == gid), None)
+        if target is None:
+            QMessageBox.information(self, "Chọn Party", "Hãy chọn 1 nhóm Party cần xóa.")
+            return
+        ans = QMessageBox.question(
+            self,
+            "Xóa nhóm Party",
+            f"Bạn có chắc muốn xóa nhóm '{target['name']}'?\nCác thành viên sẽ trở về chế độ Tự do.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        remaining = [g for g in groups if g.get("id") != gid]
+        self._save_party_groups(remaining)
+        self._append_log(f"[MultiPT] Đã xóa nhóm {target['name']}.", "warn")
+
+    def _on_grab_santa_for_party(
+        self,
+        group_id: Optional[str] = None,
+        spn_sx: Optional[QSpinBox] = None,
+        spn_sy: Optional[QSpinBox] = None,
+    ) -> None:
+        gid = group_id or self._selected_party_group_id()
+        groups = self._get_party_groups()
+        target = next((g for g in groups if g.get("id") == gid), None)
+        if target is None:
+            QMessageBox.information(self, "Chọn Party", "Hãy chọn 1 nhóm Party trước.")
+            return
+
+        # Ưu tiên: (1) Acc đang chọn trong bảng nếu đang ở Map 62 -> (2) Thành viên của chính PT này đang ở Map 62 -> (3) Acc đang chọn ở bất kỳ map nào
+        sel_pid = self._selected_row_pid()
+        sel_c = self._client_rows.get(sel_pid) if sel_pid else None
+        src_c = None
+        if sel_c and sel_c.get("ok") and int(sel_c.get("mapId", -1)) == SANTA_TOWN_MAP:
+            src_c = sel_c
+        if src_c is None:
+            for mpid in self._pids_for_party_group(gid):
+                mc = self._client_rows.get(mpid)
+                if mc and mc.get("ok") and int(mc.get("mapId", -1)) == SANTA_TOWN_MAP:
+                    src_c = mc
+                    break
+        if src_c is None and sel_c and sel_c.get("ok"):
+            src_c = sel_c
+
+        if not src_c:
+            QMessageBox.information(
+                self,
+                "Chọn Acc",
+                "Hãy bấm chọn 1 dòng tài khoản ở bảng trên (hoặc để 1 thành viên của Party đứng trong Map 62) để lấy tọa độ.",
+            )
+            return
+        x, y = int(src_c.get("x", -1)), int(src_c.get("y", -1))
+        if x < 0 or y < 0 or x > 255 or y > 255:
+            QMessageBox.warning(self, "Tọa độ không hợp lệ", "Không đọc được tọa độ hợp lệ từ tài khoản này.")
+            return
+        if spn_sx is not None and spn_sy is not None:
+            spn_sx.setValue(x)
+            spn_sy.setValue(y)
+        else:
+            target["santa_x"] = x
+            target["santa_y"] = y
+            self._save_party_groups(groups)
+        self._append_log(
+            f"[MultiPT] Đã lấy tọa độ ({x}, {y}) từ {src_c.get('player')} cho {target['name']}.",
+            "ok",
+        )
+
+    def _on_assign_checked_to_party(self) -> None:
+        gid = self._selected_party_group_id()
+        if not gid:
+            QMessageBox.information(self, "Chọn Party", "Hãy tạo hoặc chọn 1 nhóm Party ở bảng bên dưới trước.")
+            return
+        pids = self._checked_pids()
+        if not pids:
+            spid = self._selected_row_pid()
+            if spid:
+                pids = [spid]
+        names = [
+            str(self._client_rows[p].get("player", "") or "").strip()
+            for p in pids
+            if p in self._client_rows and self._client_rows[p].get("ok")
+        ]
+        names = [n for n in names if n]
+        if not names:
+            QMessageBox.information(self, "Chọn Acc", "Hãy tích chọn (hoặc bấm chọn) ít nhất 1 tài khoản ở bảng trên.")
+            return
+        self._assign_chars_to_group(names, gid, clear_per_acc=True)
+
+    def _on_auto_split_parties(self) -> None:
+        pids = self._checked_pids()
+        if not pids:
+            pids = sorted(pid for pid, c in self._client_rows.items() if c.get("ok") and c.get("player"))
+        names = [
+            str(self._client_rows[p].get("player", "") or "").strip()
+            for p in pids
+            if p in self._client_rows and self._client_rows[p].get("ok")
+        ]
+        names = [n for n in names if n]
+        if not names:
+            QMessageBox.information(self, "Chưa có Acc", "Hãy quét tài khoản MEGAMU trước khi chia nhanh nhóm Party.")
+            return
+        existing = self._get_party_groups()
+        with self._cfg_lock:
+            sx = int(self.cfg.get("santa_dest_x", 205))
+            sy = int(self.cfg.get("santa_dest_y", 25))
+            lx = int(self.cfg.get("lorencia_x", 70))
+            ly = int(self.cfg.get("lorencia_y", 147))
+        new_groups = auto_split_accounts_into_parties(
+            names,
+            existing,
+            default_santa_x=sx,
+            default_santa_y=sy,
+            default_lor_x=lx,
+            default_lor_y=ly,
+            max_size=5,
+        )
+        self._save_party_groups(new_groups)
+        self._switch_main_tab(self.TAB_OPS)
+        self._append_log(
+            f"[MultiPT] Đã chia nhanh {len(names)} tài khoản thành {len(new_groups)} nhóm Party (mỗi nhóm tối đa 5 acc). "
+            "Hãy nhập hoặc bấm 'Lấy' tọa độ Santa riêng ngay trên từng dòng Party!",
+            "ok",
+        )
+
+    def _on_select_party_members(self, group_id: Optional[str] = None) -> None:
+        gid = group_id or self._selected_party_group_id()
+        if not gid:
+            return
+        grp_pids = set(self._pids_for_party_group(gid))
+        for r in range(self.tbl_accs.rowCount()):
+            it = self.tbl_accs.item(r, 0)
             if it:
-                it.setText(txt)
-                it.setForeground(col)
+                pid = int(it.data(Qt.UserRole) or 0)
+                it.setCheckState(Qt.Checked if pid in grp_pids else Qt.Unchecked)
+
+    def _on_start_party_group(self, group_id: Optional[str] = None) -> None:
+        gid = group_id or self._selected_party_group_id()
+        groups = self._get_party_groups()
+        target = next((g for g in groups if g.get("id") == gid), None)
+        if target is None:
+            return
+        pids = self._pids_for_party_group(gid)
+        if not pids:
+            QMessageBox.information(self, "Chưa mở Acc", f"Nhóm {target['name']} chưa có tài khoản nào đang online.")
+            return
+        self._persist_ui_config()
+        self.manager.start_enter_santa(pids, self._build_worker_options)
+        for pid in pids:
+            self._on_account_state_changed(pid, "Đang khởi động...", "info")
+        self._refresh_party_groups_ui()
+        self._append_log(
+            f"[MultiPT] Bắt đầu chạy {target['name']} ({len(pids)} acc) → Santa ({target['santa_x']},{target['santa_y']}).",
+            "ok",
+        )
+
+    def _on_stop_party_group(self, group_id: Optional[str] = None) -> None:
+        gid = group_id or self._selected_party_group_id()
+        groups = self._get_party_groups()
+        target = next((g for g in groups if g.get("id") == gid), None)
+        if target is None:
+            return
+        pids = self._pids_for_party_group(gid)
+        stopped = 0
+        for pid in pids:
+            if self.manager.is_running(pid):
+                self.manager.stop_pid(pid)
+                stopped += 1
+        self._refresh_party_groups_ui()
+        if stopped > 0:
+            self._append_log(f"[MultiPT] Đã dừng {stopped} acc thuộc {target['name']}.", "warn")
+
+    def _on_toggle_party_group_run(self, group_id: str) -> None:
+        pids = self._pids_for_party_group(group_id)
+        if any(self.manager.is_running(p) for p in pids):
+            self._on_stop_party_group(group_id)
+        else:
+            self._on_start_party_group(group_id)
+
+    def _on_quick_assign_selected_party(self) -> None:
+        pid = self._selected_row_pid()
+        c = self._client_rows.get(pid) if pid else None
+        if not c or not c.get("ok") or not c.get("player"):
+            return
+        pname = str(c["player"]).strip()
+        menu = QMenu(self)
+        groups = self._get_party_groups()
+        cur_grp = find_party_group_for_char(groups, pname)
+        for g in groups:
+            mark = "✓ " if (cur_grp and cur_grp.get("id") == g.get("id")) else ""
+            act = menu.addAction(
+                f"{mark}{g['name']} — Santa ({g['santa_x']},{g['santa_y']}) [{len(g['members'])}/5]"
+            )
+            act.triggered.connect(lambda checked=False, gid=g["id"], nm=pname: self._assign_chars_to_group([nm], gid))
+        if groups:
+            menu.addSeparator()
+        act_new = menu.addAction(f"+ Tạo Party mới với {pname}...")
+        act_new.triggered.connect(lambda checked=False, nm=pname: self._on_add_party_group([nm]))
+        if cur_grp is not None:
+            act_free = menu.addAction("Gỡ khỏi nhóm (về Tự do)")
+            act_free.triggered.connect(lambda checked=False, nm=pname: self._assign_chars_to_group([nm], "", clear_per_acc=False))
+        from PySide6.QtGui import QCursor
+        menu.exec(QCursor.pos())
+
+    def _on_accounts_context_menu(self, pos) -> None:
+        pids = self._checked_pids()
+        sel_pid = self._selected_row_pid()
+        if sel_pid and sel_pid not in pids:
+            target_pids = [sel_pid]
+        else:
+            target_pids = pids or ([sel_pid] if sel_pid else [])
+        names = [
+            str(self._client_rows[p].get("player", "") or "").strip()
+            for p in target_pids
+            if p in self._client_rows and self._client_rows[p].get("ok")
+        ]
+        names = [n for n in names if n]
+        if not names:
+            return
+
+        menu = QMenu(self)
+        groups = self._get_party_groups()
+        label_prefix = f"Gán {len(names)} acc vào" if len(names) > 1 else f"Gán {names[0]} vào"
+        for g in groups:
+            act = menu.addAction(
+                f"{label_prefix} {g['name']} ({g['santa_x']},{g['santa_y']}) [{len(g['members'])}/5]"
+            )
+            act.triggered.connect(lambda checked=False, gid=g["id"], nms=list(names): self._assign_chars_to_group(nms, gid))
+        act_new = menu.addAction(f"+ Tạo Party mới từ {len(names)} acc này...")
+        act_new.triggered.connect(lambda checked=False, nms=list(names): self._on_add_party_group(nms))
+        act_free = menu.addAction("Gỡ khỏi nhóm Party (về Tự do)")
+        act_free.triggered.connect(lambda checked=False, nms=list(names): self._assign_chars_to_group(nms, "", clear_per_acc=False))
+        menu.addSeparator()
+        act_dest = menu.addAction("Đặt tọa độ đích riêng cho Acc đang chọn...")
+        act_dest.triggered.connect(self._on_edit_account_dest)
+        act_rs = menu.addAction("Đặt mốc Level Reset riêng cho Acc đang chọn...")
+        act_rs.triggered.connect(self._on_edit_account_reset_level)
+        menu.exec(self.tbl_accs.viewport().mapToGlobal(pos))
 
     def _refresh_pt_leader_combo(self, clients: List[Dict[str, Any]]) -> None:
         cur_val = str(self.cmb_pt_leader.currentData() or self.cfg.get("auto_pt_leader", "") or "").strip()
@@ -3711,7 +5539,8 @@ class SnowmanSantaWindow(QMainWindow):
         prev_checked = self._checked_pids()
         prev_sniff = self.cmb_sniff_pid.currentData()
 
-        self._client_rows.clear()
+        with self._cfg_lock:
+            self._client_rows.clear()
         self._row_index_by_pid.clear()
         self.tbl_accs.setRowCount(0)
         self.cmb_sniff_pid.clear()
@@ -3719,7 +5548,8 @@ class SnowmanSantaWindow(QMainWindow):
 
         for row_idx, c in enumerate(clients):
             pid = int(c.get("pid", 0))
-            self._client_rows[pid] = c
+            with self._cfg_lock:
+                self._client_rows[pid] = c
             self._row_index_by_pid[pid] = row_idx
             self.tbl_accs.insertRow(row_idx)
             self.tbl_accs.setRowHeight(row_idx, 30)
@@ -3773,13 +5603,20 @@ class SnowmanSantaWindow(QMainWindow):
             it_hlp.setForeground(QColor("#4ade80") if h_act else QColor("#64748b"))
             self.tbl_accs.setItem(row_idx, 6, it_hlp)
 
-            # Col 7: Party
+            # Col 7: Nhóm PT (Multi-Party Group)
+            grp_txt, grp_col, grp_tip = self._fmt_party_group_cell(pname) if ok else ("-", QColor("#64748b"), "")
+            it_grp = QTableWidgetItem(grp_txt)
+            it_grp.setForeground(grp_col)
+            it_grp.setToolTip(grp_tip)
+            self.tbl_accs.setItem(row_idx, 7, it_grp)
+
+            # Col 8: Party (in-game status)
             pt_txt, pt_col = self._fmt_party_cell(c) if ok else ("-", QColor("#64748b"))
             it_pty = QTableWidgetItem(pt_txt)
             it_pty.setForeground(pt_col)
-            self.tbl_accs.setItem(row_idx, 7, it_pty)
+            self.tbl_accs.setItem(row_idx, 8, it_pty)
 
-            # Col 8: Map
+            # Col 9: Map
             it_map = QTableWidgetItem(self._fmt_map(mid) if ok else "-")
             if mid == SANTA_TOWN_MAP:
                 it_map.setForeground(QColor("#4ade80"))
@@ -3787,29 +5624,30 @@ class SnowmanSantaWindow(QMainWindow):
                 it_map.setForeground(QColor("#38bdf8"))
             elif mid == LORENCIA_MAP:
                 it_map.setForeground(QColor("#fbbf24"))
-            self.tbl_accs.setItem(row_idx, 8, it_map)
+            self.tbl_accs.setItem(row_idx, 9, it_map)
 
-            # Col 9: Pos
-            self.tbl_accs.setItem(row_idx, 9, QTableWidgetItem(pos))
+            # Col 10: Pos
+            self.tbl_accs.setItem(row_idx, 10, QTableWidgetItem(pos))
 
-            # Col 10: Map 62 Dest
-            dest_txt, dest_col = self._fmt_dest_cell(pname)
+            # Col 11: Map 62 Dest
+            dest_txt, dest_col, dest_tip = self._fmt_dest_cell(pname)
             it_dest = QTableWidgetItem(dest_txt)
             it_dest.setForeground(dest_col)
-            self.tbl_accs.setItem(row_idx, 10, it_dest)
+            it_dest.setToolTip(dest_tip)
+            self.tbl_accs.setItem(row_idx, 11, it_dest)
 
-            # Col 11: Status
+            # Col 12: Status
             running = self.manager.is_running(pid)
             default_st = "Đang chạy..." if running else ("Đang ở Map 62" if mid == SANTA_TOWN_MAP else "Sẵn sàng")
             it_st = QTableWidgetItem(default_st if ok else str(c.get("error", "ERR")))
             it_st.setForeground(QColor("#4ade80") if mid == SANTA_TOWN_MAP else (QColor("#f87171") if not ok else QColor("#94a3b8")))
-            self.tbl_accs.setItem(row_idx, 11, it_st)
+            self.tbl_accs.setItem(row_idx, 12, it_st)
 
-            # Col 12: Action button
+            # Col 13: Action button
             btn = QPushButton("Dừng" if running else "Chạy")
             btn.setProperty("tone", "danger" if running else "success")
             btn.clicked.connect(lambda checked=False, p=pid: self._on_row_action(p))
-            self.tbl_accs.setCellWidget(row_idx, 12, btn)
+            self.tbl_accs.setCellWidget(row_idx, 13, btn)
 
             self.cmb_sniff_pid.addItem(f"{pname} (PID {pid} • Map {mid})", pid)
 
@@ -3818,11 +5656,13 @@ class SnowmanSantaWindow(QMainWindow):
             if idx >= 0:
                 self.cmb_sniff_pid.setCurrentIndex(idx)
 
+        self._refresh_party_groups_ui()
         self._update_metrics()
         self.lbl_footer.setText(f"Đã quét {len(clients)} tài khoản MEGAMU.exe.")
 
     def _on_account_snapshot_updated(self, pid: int, snap: Dict[str, Any]) -> None:
-        self._client_rows[pid] = snap
+        with self._cfg_lock:
+            self._client_rows[pid] = snap
         row_idx = self._row_index_by_pid.get(pid)
         if row_idx is None or row_idx >= self.tbl_accs.rowCount():
             return
@@ -3850,12 +5690,18 @@ class SnowmanSantaWindow(QMainWindow):
         it_hlp.setText("BẬT" if h_act else "TẮT")
         it_hlp.setForeground(QColor("#4ade80") if h_act else QColor("#64748b"))
 
+        grp_txt, grp_col, grp_tip = self._fmt_party_group_cell(pname)
+        it_grp = self.tbl_accs.item(row_idx, 7)
+        it_grp.setText(grp_txt)
+        it_grp.setForeground(grp_col)
+        it_grp.setToolTip(grp_tip)
+
         pt_txt, pt_col = self._fmt_party_cell(snap)
-        it_pty = self.tbl_accs.item(row_idx, 7)
+        it_pty = self.tbl_accs.item(row_idx, 8)
         it_pty.setText(pt_txt)
         it_pty.setForeground(pt_col)
 
-        it_map = self.tbl_accs.item(row_idx, 8)
+        it_map = self.tbl_accs.item(row_idx, 9)
         it_map.setText(self._fmt_map(mid))
         if mid == SANTA_TOWN_MAP:
             it_map.setForeground(QColor("#4ade80"))
@@ -3866,30 +5712,32 @@ class SnowmanSantaWindow(QMainWindow):
         else:
             it_map.setForeground(QColor("#cbd5e1"))
 
-        self.tbl_accs.item(row_idx, 9).setText(f"({snap.get('x', -1)}, {snap.get('y', -1)})")
+        self.tbl_accs.item(row_idx, 10).setText(f"({snap.get('x', -1)}, {snap.get('y', -1)})")
 
-        dest_txt, dest_col = self._fmt_dest_cell(pname)
-        it_dest = self.tbl_accs.item(row_idx, 10)
+        dest_txt, dest_col, dest_tip = self._fmt_dest_cell(pname)
+        it_dest = self.tbl_accs.item(row_idx, 11)
         it_dest.setText(dest_txt)
         it_dest.setForeground(dest_col)
+        it_dest.setToolTip(dest_tip)
 
         self._update_metrics()
 
     def _on_account_state_changed(self, pid: int, status_text: str, tone: str) -> None:
         row_idx = self._row_index_by_pid.get(pid)
         if row_idx is not None and row_idx < self.tbl_accs.rowCount():
-            it_st = self.tbl_accs.item(row_idx, 11)
+            it_st = self.tbl_accs.item(row_idx, 12)
             it_st.setText(status_text)
             color_map = {"ok": "#4ade80", "info": "#38bdf8", "warn": "#fbbf24", "danger": "#f87171"}
             it_st.setForeground(QColor(color_map.get(tone, "#cbd5e1")))
 
             running = self.manager.is_running(pid)
-            btn = self.tbl_accs.cellWidget(row_idx, 12)
+            btn = self.tbl_accs.cellWidget(row_idx, 13)
             if isinstance(btn, QPushButton):
                 btn.setText("Dừng" if running else "Chạy")
                 btn.setProperty("tone", "danger" if running else "success")
                 btn.style().unpolish(btn)
                 btn.style().polish(btn)
+        self._refresh_party_run_buttons()
         self._update_metrics()
 
     def _update_metrics(self) -> None:
@@ -3958,18 +5806,31 @@ class SnowmanSantaWindow(QMainWindow):
             QMessageBox.information(self, "Chọn Acc", "Hãy chọn 1 dòng tài khoản để đặt tọa độ đích riêng trong Map 62.")
             return
         pname = str(c["player"])
-        dx, dy, is_custom = self._get_dest_for_char(pname)
-        dlg = AccountDestDialog(pname, dx, dy, is_custom, self)
+        dx, dy, src, grp = self._get_dest_for_char(pname)
+        is_custom = (src == "custom")
+        dlg = AccountDestDialog(pname, dx, dy, is_custom, party_group=grp, parent=self)
         if dlg.exec() == QDialog.Accepted:
             val = dlg.result_values()
-            per = self.cfg.setdefault("per_account_dest", {})
-            if val is None:
-                per.pop(pname, None)
-                self._append_log(f"[{pname}] Đã chuyển về dùng tọa độ đích chung ({self.spn_dest_x.value()}, {self.spn_dest_y.value()}).", "info")
-            else:
-                per[pname] = {"x": val[0], "y": val[1]}
-                self._append_log(f"[{pname}] Đã lưu tọa độ đích riêng Map 62: ({val[0]}, {val[1]}).", "ok")
-            save_santa_config(self.cfg)
+            with self._cfg_lock:
+                per = self.cfg.setdefault("per_account_dest", {})
+                if val is None:
+                    for k in list(per.keys()):
+                        if str(k).strip().lower() == pname.strip().lower():
+                            per.pop(k, None)
+                    if grp is not None:
+                        self._append_log(
+                            f"[{pname}] Đã chuyển về dùng tọa độ của {grp['name']} ({grp['santa_x']}, {grp['santa_y']}).",
+                            "info",
+                        )
+                    else:
+                        self._append_log(
+                            f"[{pname}] Đã chuyển về dùng tọa độ đích chung ({self.spn_dest_x.value()}, {self.spn_dest_y.value()}).",
+                            "info",
+                        )
+                else:
+                    per[pname] = {"x": val[0], "y": val[1]}
+                    self._append_log(f"[{pname}] Đã lưu tọa độ đích riêng Map 62: ({val[0]}, {val[1]}).", "ok")
+                save_santa_config(self.cfg)
             self._refresh_dest_column()
 
     def _on_edit_account_reset_level(self) -> None:
@@ -4012,7 +5873,9 @@ class SnowmanSantaWindow(QMainWindow):
     def _on_table_double_click(self, row: int, col: int) -> None:
         if col == 3:
             self._on_edit_account_reset_level()
-        elif col == 10:
+        elif col == 7:
+            self._on_quick_assign_selected_party()
+        elif col == 11:
             self._on_edit_account_dest()
 
     def _on_sync_party_now(self) -> None:
@@ -4053,6 +5916,8 @@ class SnowmanSantaWindow(QMainWindow):
 
     def _select_rows(self, mode: str) -> None:
         for r in range(self.tbl_accs.rowCount()):
+            if self.tbl_accs.isRowHidden(r):
+                continue
             it = self.tbl_accs.item(r, 0)
             if not it:
                 continue
@@ -4084,14 +5949,18 @@ class SnowmanSantaWindow(QMainWindow):
         for pid in pids:
             self._on_account_state_changed(pid, "Đang khởi động...", "info")
         rs_desc = "Auto Reset BẬT" if self.chk_auto_reset.isChecked() else "Chỉ vào Santa"
-        pt_desc = f"Auto PT BẬT ({self.cmb_pt_scope.currentText()})" if self.chk_auto_pt.isChecked() else "Auto PT TẮT"
+        n_grps = len(self._get_party_groups())
+        pt_extra = f" • {n_grps} nhóm PT riêng" if n_grps > 0 else ""
+        pt_desc = f"Auto PT BẬT ({self.cmb_pt_scope.currentText()}{pt_extra})" if self.chk_auto_pt.isChecked() else "Auto PT TẮT"
+        self._refresh_party_groups_ui()
         self._append_log(
-            f"Bắt đầu ({rs_desc} • {pt_desc}) • Đích Map 62 ({self.spn_dest_x.value()},{self.spn_dest_y.value()}) • Bãi Lorencia ({self.spn_lor_x.value()},{self.spn_lor_y.value()}) cho {len(pids)} acc: {pids}",
+            f"Bắt đầu ({rs_desc} • {pt_desc}) • Đích chung Map 62 ({self.spn_dest_x.value()},{self.spn_dest_y.value()}) • Bãi Lorencia ({self.spn_lor_x.value()},{self.spn_lor_y.value()}) cho {len(pids)} acc: {pids}",
             "ok",
         )
 
     def _on_stop_all(self) -> None:
         self.manager.stop_all()
+        self._refresh_party_groups_ui()
         self._update_metrics()
 
     def _on_toggle_sniffer(self) -> None:
@@ -4104,7 +5973,8 @@ class SnowmanSantaWindow(QMainWindow):
         self.btn_sniff_toggle.setText("Tắt Sniffer" if enabled else "Bật Sniffer")
         self.manager.set_sniffer_target(int(pid or 0), enabled)
         if enabled:
-            self._switch_bot_tab(1)
+            self._switch_main_tab(self.TAB_LOGS)
+            self._switch_log_tab(self.LOG_SUB_PKT)
 
     def _on_packet_captured(self, pid: int, p: Dict[str, Any]) -> None:
         p["pid"] = pid
@@ -4158,7 +6028,7 @@ class SnowmanSantaWindow(QMainWindow):
         self._append_log(f"Đã xuất {len(self._packet_log)} gói tin ra {path}", "ok")
 
     def _on_clear_bottom(self) -> None:
-        if self.bot_stack.currentIndex() == 0:
+        if self.bot_stack.currentIndex() == self.LOG_SUB_TEXT:
             self.txt_log.clear()
         else:
             self._packet_log.clear()
@@ -4189,6 +6059,7 @@ def main() -> int:
         print(
             f"[SMOKE-TEST] rc={rc} total={win.c_total.text()} lor={win.c_lor.text()} "
             f"ev={win.c_ev.text()} santa={win.c_santa.text()} stars={win.c_stars.text()} pt={win.c_pt.text()} "
+            f"party_groups={len(win._get_party_groups())} "
             f"ram={win.c_ram.text()} dest=({win.spn_dest_x.value()},{win.spn_dest_y.value()}) "
             f"lor_spot=({win.spn_lor_x.value()},{win.spn_lor_y.value()}) "
             f"auto_reset={win.chk_auto_reset.isChecked()} auto_pt={win.chk_auto_pt.isChecked()} "

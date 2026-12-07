@@ -1,0 +1,15 @@
+{
+  "tool_path": "",
+  "exe_path": "",
+  "dll_path": "",
+  "wait_ms": 200,
+  "target_proc_name": "",
+  "bypass_mutex": true,
+  "slots": [
+    "Slot_01",
+    "Slot_02",
+    "Slot_03",
+    "Slot_04",
+    "Slot_05"
+  ]
+}

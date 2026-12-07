@@ -1,6 +1,6 @@
 {
   "auto_move_ev": true,
-  "ev_cmd_index": 0,
+  "ev_cmd_index": 1,
   "auto_confirm_yes": true,
   "retry_ms": 1100,
   "enable_santa_dest": true,
@@ -13,7 +13,11 @@
   "auto_reset_cycle": true,
   "reset_level_mode": "fixed",
   "reset_level": 380,
-  "per_account_reset_level": {},
+  "per_account_reset_level": {
+    "kichi1pro": 390,
+    "v1otex": 390,
+    "frex4t": 390
+  },
   "return_santa_level": 10,
   "lorencia_x": 74,
   "lorencia_y": 140,
@@ -22,10 +26,10 @@
   "min_add_points": 200,
   "stat_mode": "custom",
   "stat_ratio": {
-    "str": 40,
+    "str": 30,
     "agi": 40,
     "vit": 0,
-    "ene": 10,
+    "ene": 30,
     "cmd": 0
   },
   "auto_pt_enabled": true,
@@ -33,6 +37,24 @@
   "auto_pt_leader": "",
   "auto_pt_only_own": true,
   "auto_pt_max_dist": 16,
+  "party_groups": [
+    {
+      "id": "pt_205120",
+      "name": "Party 1",
+      "leader": "",
+      "santa_x": 199,
+      "santa_y": 161,
+      "use_custom_lor": false,
+      "lor_x": 74,
+      "lor_y": 140,
+      "members": [
+        "frex4t",
+        "kichi1pro",
+        "v1otex"
+      ],
+      "color": "#38bdf8"
+    }
+  ],
   "eco_fps_enabled": true,
   "eco_fps_limit": 15,
   "eco_ram_trim_enabled": false,

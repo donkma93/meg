@@ -1,0 +1,209 @@
+{
+  "schema_version": 1,
+  "enabled": true,
+  "mode": "frida",
+  "machine_salt": "megamu:hwid:v1:ced0258a5e87d242",
+  "redirect_game_registry": false,
+  "slots": {
+    "Slot_01": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_02": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_03": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_04": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_05": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_06": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_07": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_08": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_09": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_10": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_11": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_12": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_13": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_14": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_15": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_16": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_17": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_18": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_19": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_20": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_21": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_22": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_23": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_24": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_25": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_26": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_27": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_28": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_29": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_30": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_31": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_32": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_33": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_34": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_35": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_36": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_37": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_38": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_39": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_40": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_41": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_42": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_43": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_44": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_45": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_46": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_47": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_48": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_49": {
+      "seed_override": "",
+      "seed_epoch": 0
+    },
+    "Slot_50": {
+      "seed_override": "",
+      "seed_epoch": 0
+    }
+  }
+}

@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -18,7 +19,9 @@ from pathlib import Path
 
 _PID_RE = re.compile(r"\bPID=(\d+)\b")
 _SLOT_RE = re.compile(r"^(.*?)(\d+)$")
-_APP_DIR = Path(__file__).resolve().parent
+_IS_FROZEN = bool(getattr(sys, "frozen", False))
+_APP_DIR = Path(sys.executable).resolve().parent if _IS_FROZEN else Path(__file__).resolve().parent
+_BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", _APP_DIR))
 _EXTRACTED_DIR = _APP_DIR / "HWID_Launcher_Pro_v1_extracted"
 _CONFIG_FILE = _APP_DIR / "hwid_config.json"
 
@@ -27,10 +30,11 @@ def _find_default_tool() -> str:
     for candidate in (
         _APP_DIR / "bin" / "HWIDTool.exe",
         _APP_DIR / "HWIDTool.exe",
+        _BUNDLE_DIR / "bin" / "HWIDTool.exe",
     ):
         if candidate.is_file():
             return str(candidate)
-    return str(_APP_DIR / "HWIDTool.exe")
+    return str(_APP_DIR / "bin" / "HWIDTool.exe")
 
 
 def _find_default_dll() -> str:
@@ -38,9 +42,11 @@ def _find_default_dll() -> str:
         _APP_DIR / "bin" / "HWIDTool_x64.dll",
         _APP_DIR / "HWIDTool_x64.dll",
         _EXTRACTED_DIR / "HWIDTool_x64.dll",
+        _BUNDLE_DIR / "bin" / "HWIDTool_x64.dll",
         _APP_DIR / "bin" / "HWIDTool_x86.dll",
         _APP_DIR / "HWIDTool_x86.dll",
         _EXTRACTED_DIR / "HWIDTool_x86.dll",
+        _BUNDLE_DIR / "bin" / "HWIDTool_x86.dll",
     ):
         if candidate.is_file():
             return str(candidate)
@@ -437,30 +443,38 @@ def inspect_process_hwid(pid: int, expected_dll_name: str = "") -> dict:
     }
 
 
-_PROBE_CODE = r"""
-import ctypes, json, os, winreg
-from ctypes import wintypes
-dll_path = os.environ.pop("_PROBE_DLL_PATH")
-ctypes.WinDLL(dll_path)
-mg = ""
-hwg = ""
-try:
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as k:
-        mg, _ = winreg.QueryValueEx(k, "MachineGuid")
-except Exception:
-    pass
-try:
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001") as k:
-        hwg, _ = winreg.QueryValueEx(k, "HwProfileGuid")
-except Exception:
-    pass
-vol = wintypes.DWORD(0)
-ctypes.windll.kernel32.GetVolumeInformationW("C:\\", None, 0, ctypes.byref(vol), None, None, None, 0)
-print(json.dumps({"machine_guid": mg, "hw_profile_guid": hwg, "volume_serial": f"0x{vol.value:08X}"}))
-"""
+def _run_hwid_probe_worker(dll_path: str, out_file: str | None = None) -> int:
+    """Nạp DLL trong tiến trình con sạch để đọc chính xác HWID giả lập theo HWID_SLOT_SEED."""
+    import winreg
+    from ctypes import wintypes
+
+    ctypes.WinDLL(dll_path)
+    mg = ""
+    hwg = ""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as k:
+            mg, _ = winreg.QueryValueEx(k, "MachineGuid")
+    except Exception:
+        pass
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001",
+        ) as k:
+            hwg, _ = winreg.QueryValueEx(k, "HwProfileGuid")
+    except Exception:
+        pass
+    vol = wintypes.DWORD(0)
+    ctypes.windll.kernel32.GetVolumeInformationW("C:\\", None, 0, ctypes.byref(vol), None, None, None, 0)
+    payload = json.dumps({"machine_guid": mg, "hw_profile_guid": hwg, "volume_serial": f"0x{vol.value:08X}"})
+    if out_file:
+        Path(out_file).write_text(payload, encoding="utf-8")
+    else:
+        print(payload)
+    return 0
 
 
-def probe_hwid_values(dll_path: str | Path, slot_seed: str, timeout: float = 5.0) -> dict | None:
+def probe_hwid_values(dll_path: str | Path, slot_seed: str, timeout: float = 8.0) -> dict | None:
     """Chạy tiến trình con tách biệt để đọc chính xác thông số HWID mà DLL sinh ra cho slot_seed."""
     p = Path(dll_path)
     if not p.is_file():
@@ -468,18 +482,25 @@ def probe_hwid_values(dll_path: str | Path, slot_seed: str, timeout: float = 5.0
     env = os.environ.copy()
     env["HWID_SLOT_SEED"] = slot_seed
     env["HWID_BYPASS_MUTEX"] = "1"
-    env["_PROBE_DLL_PATH"] = str(p.resolve())
     try:
-        proc = subprocess.run(
-            [sys.executable, "-c", _PROBE_CODE],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return json.loads(proc.stdout.strip().splitlines()[-1])
+        with tempfile.TemporaryDirectory(prefix="hwid_probe_") as tmp_dir:
+            out_path = Path(tmp_dir) / "probe.json"
+            if _IS_FROZEN:
+                cmd = [sys.executable, "--probe-hwid", str(p.resolve()), "--probe-out", str(out_path)]
+            else:
+                cmd = [sys.executable, str(Path(__file__).resolve()), "--probe-hwid", str(p.resolve()), "--probe-out", str(out_path)]
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode == 0 and out_path.is_file():
+                return json.loads(out_path.read_text(encoding="utf-8"))
+            if proc.returncode == 0 and proc.stdout.strip():
+                return json.loads(proc.stdout.strip().splitlines()[-1])
     except Exception:
         pass
     return None
@@ -660,7 +681,9 @@ def load_saved_config() -> dict:
                 cfg.update(data)
         except Exception:
             pass
-    if not cfg.get("dll_path"):
+    if not cfg.get("tool_path") or not Path(str(cfg["tool_path"])).is_file():
+        cfg["tool_path"] = _find_default_tool()
+    if not cfg.get("dll_path") or not Path(str(cfg["dll_path"])).is_file():
         cfg["dll_path"] = _find_default_dll()
     if not isinstance(cfg.get("slots"), list) or not cfg["slots"]:
         cfg["slots"] = list(DEFAULT_CONFIG["slots"])
@@ -1137,6 +1160,19 @@ def run_gui() -> int:
 
 
 def main() -> int:
+    # Chế độ nội bộ đọc HWID trong tiến trình con sạch (hỗ trợ cả bản build PyInstaller)
+    if len(sys.argv) >= 3 and sys.argv[1] == "--probe-hwid":
+        dll_arg = sys.argv[2]
+        out_arg = sys.argv[4] if len(sys.argv) >= 5 and sys.argv[3] == "--probe-out" else None
+        return _run_hwid_probe_worker(dll_arg, out_arg)
+
+    if len(sys.argv) == 2 and sys.argv[1] == "--smoke-test":
+        cfg = load_saved_config()
+        tool_ok = Path(cfg["tool_path"]).is_file()
+        dll_ok = bool(cfg["dll_path"]) and Path(cfg["dll_path"]).is_file()
+        print(f"[SMOKE-TEST] app_dir={_APP_DIR} frozen={_IS_FROZEN} tool_ok={tool_ok} dll_ok={dll_ok} slots={len(cfg['slots'])}")
+        return 0 if (tool_ok and dll_ok) else 1
+
     # Nếu chạy không tham số hoặc truyền --gui -> mở giao diện GUI
     if len(sys.argv) == 1 or (len(sys.argv) == 2 and sys.argv[1] == "--gui"):
         return run_gui()

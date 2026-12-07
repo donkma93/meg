@@ -251,5 +251,218 @@ class TestPerAccountResetLevel(unittest.TestCase):
         assert eff_fix == 380 and is_c2 is False
 
 
+class TestMultiPartyGroupsAndCoords(unittest.TestCase):
+    def test_normalize_enforces_unique_membership_and_valid_leader(self):
+        raw = [
+            {
+                "id": "pt_1",
+                "name": "Party 1",
+                "leader": "AccA",
+                "santa_x": 300,
+                "santa_y": -5,
+                "members": ["AccA", "AccB", "acca"],
+            },
+            {
+                "id": "pt_1",  # duplicate id -> auto-uniqued
+                "name": "Party 2",
+                "leader": "AccA",  # AccA already claimed by pt_1 -> cleared
+                "santa_x": 180,
+                "santa_y": 150,
+                "use_custom_lor": True,
+                "lor_x": 110,
+                "lor_y": 175,
+                "members": ["AccA", "AccC", "AccD"],
+            },
+        ]
+        norm = santa.normalize_party_groups(raw)
+        assert len(norm) == 2
+        assert norm[0]["id"] == "pt_1"
+        assert norm[0]["santa_x"] == 255 and norm[0]["santa_y"] == 0
+        assert norm[0]["members"] == ["AccA", "AccB"]
+        assert norm[0]["leader"] == "AccA"
+        assert norm[1]["id"] != norm[0]["id"]
+        assert norm[1]["members"] == ["AccC", "AccD"]
+        assert norm[1]["leader"] == ""
+        assert norm[1]["use_custom_lor"] is True and norm[1]["lor_x"] == 110
+
+    def test_coord_resolution_hierarchy_custom_over_party_over_default(self):
+        cfg = {
+            "santa_dest_x": 205,
+            "santa_dest_y": 25,
+            "lorencia_x": 74,
+            "lorencia_y": 140,
+            "per_account_dest": {"AccB": {"x": 226, "y": 199}},
+            "party_groups": [
+                {
+                    "id": "pt_1",
+                    "name": "Party 1",
+                    "santa_x": 225,
+                    "santa_y": 198,
+                    "use_custom_lor": False,
+                    "lor_x": 90,
+                    "lor_y": 90,
+                    "members": ["AccA", "AccB"],
+                },
+                {
+                    "id": "pt_2",
+                    "name": "Party 2",
+                    "santa_x": 180,
+                    "santa_y": 150,
+                    "use_custom_lor": True,
+                    "lor_x": 115,
+                    "lor_y": 175,
+                    "members": ["AccC"],
+                },
+            ],
+        }
+        # Party 1 default member -> party coord
+        x, y, src, grp = santa.resolve_char_santa_dest("acca", cfg)
+        assert (x, y, src) == (225, 198, "party") and grp["id"] == "pt_1"
+        # Party 1 member with custom override -> per_account_dest wins
+        x2, y2, src2, grp2 = santa.resolve_char_santa_dest("AccB", cfg)
+        assert (x2, y2, src2) == (226, 199, "custom") and grp2["id"] == "pt_1"
+        # Party 2 member -> party 2 coord
+        x3, y3, src3, grp3 = santa.resolve_char_santa_dest("AccC", cfg)
+        assert (x3, y3, src3) == (180, 150, "party") and grp3["id"] == "pt_2"
+        # Unassigned -> global default
+        x4, y4, src4, grp4 = santa.resolve_char_santa_dest("SoloX", cfg)
+        assert (x4, y4, src4) == (205, 25, "default") and grp4 is None
+
+        # Lorencia coords: Party 1 uses default, Party 2 uses custom lor
+        lx1, ly1, lsrc1, _ = santa.resolve_char_lorencia_dest("AccA", cfg)
+        assert (lx1, ly1, lsrc1) == (74, 140, "default")
+        lx2, ly2, lsrc2, _ = santa.resolve_char_lorencia_dest("AccC", cfg)
+        assert (lx2, ly2, lsrc2) == (115, 175, "party")
+
+    def test_allowed_party_names_strict_group_isolation(self):
+        groups = [
+            {"id": "pt_1", "name": "Party 1", "members": ["A1", "A2"]},
+            {"id": "pt_2", "name": "Party 2", "members": ["B1", "B2"]},
+        ]
+        all_names = ["A1", "A2", "B1", "B2", "Free1", "Free2"]
+        assert set(santa.resolve_allowed_party_names("A1", all_names, groups)) == {"A1", "A2"}
+        assert set(santa.resolve_allowed_party_names("b2", all_names, groups)) == {"B1", "B2"}
+        assert set(santa.resolve_allowed_party_names("Free1", all_names, groups)) == {"Free1", "Free2"}
+        # Empty groups -> backward compatible
+        assert santa.resolve_allowed_party_names("A1", all_names, []) == all_names
+
+    def test_auto_split_preserves_existing_party_coords(self):
+        existing = [
+            {"id": "pt_1", "name": "Bãi Trên", "santa_x": 225, "santa_y": 198, "members": ["Old1"]},
+            {"id": "pt_2", "name": "Bãi Dưới", "santa_x": 160, "santa_y": 120, "members": ["Old2"]},
+        ]
+        chars = [f"Char{i}" for i in range(1, 13)]
+        res = santa.auto_split_accounts_into_parties(chars, existing, default_santa_x=205, default_santa_y=25)
+        assert len(res) == 3
+        assert len(res[0]["members"]) == 5 and res[0]["santa_x"] == 225 and res[0]["name"] == "Bãi Trên"
+        assert len(res[1]["members"]) == 5 and res[1]["santa_x"] == 160 and res[1]["name"] == "Bãi Dưới"
+        assert len(res[2]["members"]) == 2 and res[2]["santa_x"] == 205 and res[2]["name"] == "Party 3"
+
+    def test_plan_party_invites_isolates_groups_even_at_same_spot(self):
+        # All 6 accounts standing right on top of each other at Santa entrance (205, 25)
+        accs = [
+            _acc(101, "A1", map_id=62, x=205, y=25),
+            _acc(102, "A2", map_id=62, x=205, y=25),
+            _acc(201, "B1", map_id=62, x=205, y=25),
+            _acc(202, "B2", map_id=62, x=205, y=25),
+            _acc(301, "Free1", map_id=62, x=205, y=25),
+            _acc(302, "Free2", map_id=62, x=205, y=25),
+        ]
+        groups = [
+            {"id": "pt_1", "name": "Party 1", "leader": "", "santa_x": 225, "santa_y": 198, "members": ["A1", "A2"]},
+            {"id": "pt_2", "name": "Party 2", "leader": "B2", "santa_x": 180, "santa_y": 150, "members": ["B1", "B2"]},
+        ]
+        plan = santa.plan_party_invites(accs, scope="santa_only", max_dist=16, party_groups=groups)
+        assert len(plan) == 3
+        by_pair = {(p["leader_name"], p["target_name"]): p.get("group_id", "") for p in plan}
+        assert by_pair[("A1", "A2")] == "pt_1"
+        assert by_pair[("B2", "B1")] == "pt_2"  # respects Party 2's leader B2!
+        assert by_pair[("Free1", "Free2")] == ""
+
+    def test_plan_party_invites_group_leader_absent_does_not_block_other_groups(self):
+        accs = [
+            _acc(101, "A1", map_id=62, x=225, y=198),
+            _acc(102, "A2", map_id=62, x=226, y=198),
+            _acc(201, "B1", map_id=62, x=180, y=150),
+            _acc(202, "B2", map_id=62, x=181, y=150),
+            _acc(203, "BLead", map_id=0, x=74, y=140),  # BLead resetting in Lorencia
+        ]
+        groups = [
+            {"id": "pt_1", "name": "Party 1", "leader": "", "members": ["A1", "A2"]},
+            {"id": "pt_2", "name": "Party 2", "leader": "BLead", "members": ["BLead", "B1", "B2"]},
+        ]
+        plan = santa.plan_party_invites(accs, scope="santa_only", max_dist=16, party_groups=groups)
+        assert len(plan) == 1
+        assert plan[0]["leader_name"] == "A1" and plan[0]["target_name"] == "A2"
+
+    def test_manager_dispatches_parallel_isolated_group_invites(self):
+        mgr = santa.SnowmanManager(santa.load_offsets())
+        now = time.time()
+        scripts = {}
+        for pid, nm in ((101, "A1"), (102, "A2"), (201, "B1"), (202, "B2")):
+            sc = MagicMock()
+            scripts[pid] = sc
+            mgr._workers[pid] = MagicMock()
+            mgr._sessions[pid] = (MagicMock(), sc)
+            snap = _acc(pid, nm, map_id=62, x=205, y=25)
+            snap["_ts"] = now
+            mgr._live_snapshots[pid] = snap
+
+        opts = {
+            "auto_pt_enabled": True,
+            "auto_pt_scope": "santa_only",
+            "auto_pt_leader": "",
+            "auto_pt_max_dist": 16,
+            "party_groups": [
+                {"id": "pt_1", "name": "Party 1", "members": ["A1", "A2"]},
+                {"id": "pt_2", "name": "Party 2", "members": ["B1", "B2"]},
+            ],
+        }
+        mgr._maybe_coordinate_auto_party(opts)
+        scripts[101].exports_sync.queue_party_invite.assert_called_once_with("A2")
+        scripts[102].exports_sync.mark_expected_party_invite.assert_called_once_with(10000)
+        scripts[201].exports_sync.queue_party_invite.assert_called_once_with("B2")
+        scripts[202].exports_sync.mark_expected_party_invite.assert_called_once_with(10000)
+
+
+class TestAntiDisconnectPacketSafety(unittest.TestCase):
+    def test_no_illegal_d00a_and_safe_rate_limits_in_frida_js(self):
+        assert "leave_santa_d00a" not in santa.EXTRA_RVAS
+        js = santa.build_snowman_frida_js(santa.load_offsets())
+        for forbidden in ("nativeLeaveSantaD00A", "queueLeaveSanta", "pendingLeaveSanta", "mt_leave_santa"):
+            assert forbidden not in js, f"Forbidden disconnect-prone token still present: {forbidden}"
+        for required in (
+            "CHAT_PACE_MS = 1150",
+            "HELPER_PACKET_COOLDOWN_MS = 1800",
+            "NPC_TALK_COOLDOWN_MS = 1200",
+            "PARTY_INVITE_COOLDOWN_MS = 2500",
+            "nativeChatFrameSend(cf, str, 0, ptr(0))",
+            "isGsDisconnected(game)",
+            "không có kết nối",
+            "curMidTalk === 40 || curMidTalk === 65",
+        ):
+            assert required in js, f"Missing anti-disconnect safeguard in Frida JS: {required}"
+
+    def test_auto_party_skips_disconnected_clients(self):
+        mgr = santa.SnowmanManager(santa.load_offsets())
+        now = time.time()
+        sc1, sc2 = MagicMock(), MagicMock()
+        for pid, sc, nm, dc in ((101, sc1, "A1", False), (102, sc2, "A2", True)):
+            mgr._workers[pid] = MagicMock()
+            mgr._sessions[pid] = (MagicMock(), sc)
+            snap = _acc(pid, nm, map_id=62, x=225, y=198)
+            snap["disconnected"] = dc
+            snap["_ts"] = now
+            mgr._live_snapshots[pid] = snap
+
+        mgr._maybe_coordinate_auto_party({
+            "auto_pt_enabled": True,
+            "auto_pt_scope": "santa_only",
+            "auto_pt_leader": "",
+            "auto_pt_max_dist": 16,
+        })
+        sc1.exports_sync.queue_party_invite.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

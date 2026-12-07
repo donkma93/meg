@@ -137,6 +137,7 @@ def main() -> int:
         "auto_pt_leader": "",
         "auto_pt_only_own": True,
         "auto_pt_max_dist": 16,
+        "party_groups": [],
         "eco_fps_enabled": True,
         "eco_fps_limit": 15,
         "eco_ram_trim_enabled": True,
