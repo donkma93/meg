@@ -61,3 +61,9 @@ installer_staging/
 dump_new/
 
 dump_current/
+
+# Allow HWIDTool x64/x86 DLLs in HWID_Launcher_Project/bin
+!HWID_Launcher_Project/bin/
+HWID_Launcher_Project/bin/*
+!HWID_Launcher_Project/bin/HWIDTool_x64.dll
+!HWID_Launcher_Project/bin/HWIDTool_x86.dll
