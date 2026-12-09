@@ -81,7 +81,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 BASE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
@@ -93,7 +93,10 @@ SNOWMAN_CLASS_ID = 467  # 0x1D3
 SNOWMAN_DEFAULT_X = 225
 SNOWMAN_DEFAULT_Y = 25
 LORENCIA_MAP = 0
-EVENT_SQUARE_MAPS = (40, 65)
+EVENT_SQUARE_NORMAL_MAP = 40
+EVENT_SQUARE_MASTER_MAP = 65
+EVENT_SQUARE_MAPS = (EVENT_SQUARE_NORMAL_MAP, EVENT_SQUARE_MASTER_MAP)
+VALID_PARTY_EV_MODES = ("default", "ev", "evm")
 SANTA_TOWN_MAP = 62
 STAR_ITEM_ID = 7179     # Group 14, Index 11 (14*512 + 11)
 STAR_ITEM_LEVEL = 1     # +1 = Star of Sacred Birth (Sao vào Santa)
@@ -462,6 +465,9 @@ def normalize_party_groups(
         use_custom_lor = bool(raw.get("use_custom_lor", False))
         lx = _clamp_coord(raw.get("lor_x", default_lor_x), default_lor_x)
         ly = _clamp_coord(raw.get("lor_y", default_lor_y), default_lor_y)
+        ev_mode = str(raw.get("ev_mode", "default") or "default").strip().lower()
+        if ev_mode not in VALID_PARTY_EV_MODES:
+            ev_mode = "default"
 
         members: List[str] = []
         raw_members = raw.get("members") or []
@@ -482,6 +488,7 @@ def normalize_party_groups(
             "id": gid,
             "name": name,
             "leader": leader,
+            "ev_mode": ev_mode,
             "santa_x": sx,
             "santa_y": sy,
             "use_custom_lor": use_custom_lor,
@@ -575,6 +582,30 @@ def resolve_char_lorencia_dest(
     return def_x, def_y, "default", grp
 
 
+def resolve_char_event_map(
+    char_name: str,
+    cfg: Dict[str, Any],
+) -> Tuple[str, int, str, Optional[Dict[str, Any]]]:
+    """
+    Xác định lệnh & Map Event Square mục tiêu cho nhân vật:
+    1) Nếu thuộc nhóm Party có chọn riêng `ev_mode` ("ev" -> /m ev Map 40, "evm" -> /m evm Map 65) -> source = "party"
+    2) Ngược lại -> dùng cài đặt chung `ev_cmd_index` (0=/m ev Map 40, 1=/m evm Map 65) -> source = "default"
+    Trả về (ev_cmd, target_map_id, source, group_or_none).
+    """
+    cname = str(char_name or "").strip()
+    grp = find_party_group_for_char(cfg.get("party_groups"), cname) if cname else None
+    if grp is not None:
+        mode = str(grp.get("ev_mode", "default") or "default").strip().lower()
+        if mode == "ev":
+            return "/m ev", EVENT_SQUARE_NORMAL_MAP, "party", grp
+        if mode == "evm":
+            return "/m evm", EVENT_SQUARE_MASTER_MAP, "party", grp
+
+    if int(cfg.get("ev_cmd_index", 0) or 0) == 0:
+        return "/m ev", EVENT_SQUARE_NORMAL_MAP, "default", grp
+    return "/m evm", EVENT_SQUARE_MASTER_MAP, "default", grp
+
+
 def resolve_allowed_party_names(
     char_name: str,
     managed_names: List[str],
@@ -649,6 +680,7 @@ def auto_split_accounts_into_parties(
             "id": str(old.get("id", "") or f"pt_{g_idx + 1}"),
             "name": str(old.get("name", "") or f"Party {g_idx + 1}"),
             "leader": lead,
+            "ev_mode": str(old.get("ev_mode", "default") or "default"),
             "santa_x": _clamp_coord(old.get("santa_x", default_santa_x), default_santa_x),
             "santa_y": _clamp_coord(old.get("santa_y", default_santa_y), default_santa_y),
             "use_custom_lor": bool(old.get("use_custom_lor", False)),
@@ -2233,6 +2265,16 @@ class PartyGroupDialog(QDialog):
         color_row.addStretch(1)
         form.addRow("Màu nhận diện:", color_row)
 
+        # Map Event Square riêng cho Party này (EV Thường 40 / EV Master 65 / Mặc định)
+        self.cmb_ev_mode = QComboBox()
+        self.cmb_ev_mode.addItem("Theo mặc định chung (tab Cài đặt)", "default")
+        self.cmb_ev_mode.addItem("/m ev  — Map 40 (EV Thường)", "ev")
+        self.cmb_ev_mode.addItem("/m evm — Map 65 (EV Master)", "evm")
+        cur_ev_mode = str((group or {}).get("ev_mode", "default") or "default").strip().lower()
+        ev_idx = self.cmb_ev_mode.findData(cur_ev_mode)
+        self.cmb_ev_mode.setCurrentIndex(ev_idx if ev_idx >= 0 else 0)
+        form.addRow("Map Event Square:", self.cmb_ev_mode)
+
         # Tọa độ Map Santa (62)
         santa_row = QHBoxLayout()
         santa_row.setSpacing(6)
@@ -2477,6 +2519,7 @@ class PartyGroupDialog(QDialog):
             "id": self._group_id or f"pt_{int(time.time() * 1000) % 1000000}",
             "name": self.edt_name.text().strip(),
             "leader": str(self.cmb_leader.currentData() or "").strip(),
+            "ev_mode": str(self.cmb_ev_mode.currentData() or "default"),
             "santa_x": int(self.spn_sx.value()),
             "santa_y": int(self.spn_sy.value()),
             "use_custom_lor": bool(self.chk_custom_lor.isChecked()),
@@ -3118,6 +3161,12 @@ class SnowmanManager(QObject):
                     self._maybe_coordinate_auto_party(opts)
                 auto_move_ev = bool(opts.get("auto_move_ev", True))
                 ev_cmd = str(opts.get("ev_cmd", "/m ev"))
+                ev_target_map = int(
+                    opts.get(
+                        "ev_target_map",
+                        EVENT_SQUARE_NORMAL_MAP if ev_cmd.strip().lower() == "/m ev" else EVENT_SQUARE_MASTER_MAP,
+                    )
+                )
                 auto_confirm_yes = bool(opts.get("auto_confirm_yes", True))
                 retry_ms = max(400, int(opts.get("retry_ms", 1200)))
                 enable_santa_dest = bool(opts.get("enable_santa_dest", True))
@@ -3563,8 +3612,9 @@ class SnowmanManager(QObject):
                             sc.exports_sync.queue_confirm_dialog()
                             break
 
-                # ── PHASE 3A1: VỀ EVENT SQUARE (MAP 40 / 65) ─────────────────
-                if mid not in EVENT_SQUARE_MAPS:
+                # ── PHASE 3A1: VỀ ĐÚNG EVENT SQUARE CỦA PARTY (MAP 40 / 65) ──
+                need_ev_warp = (mid != ev_target_map) if auto_move_ev else (mid not in EVENT_SQUARE_MAPS)
+                if need_ev_warp:
                     if not auto_move_ev:
                         self.account_state_changed.emit(pid, f"Đang ở Map {mid} — hãy về Event Square!", "warn")
                         if stop_ev.wait(1.0):
@@ -3573,8 +3623,16 @@ class SnowmanManager(QObject):
                     if now - last_move_ev_ts >= 5.0:
                         last_move_ev_ts = now
                         sc.exports_sync.queue_stop_move()
-                        self.account_state_changed.emit(pid, f"Đang gửi {ev_cmd} về Event Square...", "info")
-                        self._emit_log(f"[{player_label}] Đủ Lv {level} (Map {mid}) → gửi {ev_cmd} về Event Square", "info")
+                        ev_label = (
+                            "Event Square [M] (Map 65)"
+                            if ev_target_map == EVENT_SQUARE_MASTER_MAP
+                            else "Event Square (Map 40)"
+                        )
+                        self.account_state_changed.emit(pid, f"Đang gửi {ev_cmd} → {ev_label}...", "info")
+                        self._emit_log(
+                            f"[{player_label}] Đủ Lv {level} (Map {mid}) → gửi {ev_cmd} về {ev_label}",
+                            "info",
+                        )
                         sc.exports_sync.queue_chat(ev_cmd)
                     if stop_ev.wait(0.8):
                         break
@@ -3953,7 +4011,7 @@ class SnowmanSantaWindow(QMainWindow):
 
         self.lbl_party_empty_hint = QLabel(
             "💡 Chưa có nhóm Party nào — bấm 'Chia nhanh nhóm 5' hoặc '+ Thêm Party' để tạo PT 1, PT 2, PT 3... "
-            "rồi nhập trực tiếp tọa độ Map Santa (62) & Lorencia riêng ngay trên từng dòng Party!"
+            "rồi chọn Map Event (EV / Master) và nhập trực tiếp tọa độ Map Santa (62) & Lorencia riêng trên từng dòng Party!"
         )
         self.lbl_party_empty_hint.setWordWrap(True)
         self.lbl_party_empty_hint.setStyleSheet(
@@ -3962,9 +4020,10 @@ class SnowmanSantaWindow(QMainWindow):
         )
         pt_lay.addWidget(self.lbl_party_empty_hint)
 
-        self.tbl_parties = QTableWidget(0, 6)
+        self.tbl_parties = QTableWidget(0, 7)
         self.tbl_parties.setHorizontalHeaderLabels([
             "Nhóm Party",
+            "Map Event",
             "Tọa độ Santa (Map 62) — Sửa trực tiếp",
             "Bãi Lorencia (Map 0) riêng",
             "Chủ PT nhóm",
@@ -3975,12 +4034,13 @@ class SnowmanSantaWindow(QMainWindow):
         self.tbl_parties.setSelectionBehavior(QTableWidget.SelectRows)
         self.tbl_parties.setEditTriggers(QTableWidget.NoEditTriggers)
         self.tbl_parties.verticalHeader().setVisible(False)
-        self.tbl_parties.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
-        self.tbl_parties.setColumnWidth(0, 128)
-        self.tbl_parties.setColumnWidth(1, 238)
-        self.tbl_parties.setColumnWidth(2, 224)
-        self.tbl_parties.setColumnWidth(3, 132)
-        self.tbl_parties.setColumnWidth(5, 144)
+        self.tbl_parties.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.tbl_parties.setColumnWidth(0, 118)
+        self.tbl_parties.setColumnWidth(1, 126)
+        self.tbl_parties.setColumnWidth(2, 228)
+        self.tbl_parties.setColumnWidth(3, 212)
+        self.tbl_parties.setColumnWidth(4, 122)
+        self.tbl_parties.setColumnWidth(6, 138)
         pt_lay.addWidget(self.tbl_parties, 1)
 
         # Thanh bật/tắt nhanh các chế độ chính ngay dưới bảng Party (khỏi chuyển tab)
@@ -4112,7 +4172,10 @@ class SnowmanSantaWindow(QMainWindow):
         dest_r3.addStretch(1)
         c_santa_l.addLayout(dest_r3)
 
-        lbl_s_note = QLabel("• Lưu ý: Acc đã thuộc nhóm Party sẽ tự chạy theo tọa độ riêng của Party đó (chỉnh ở tab Điều hành & Nhiều Party).")
+        lbl_s_note = QLabel(
+            "• Lưu ý: Lệnh /m ev hoặc /m evm và tọa độ ở đây là mặc định chung. "
+            "Mỗi Party có thể chọn riêng Map Event (EV / Master) và tọa độ Santa riêng ở tab Điều hành & Nhiều Party."
+        )
         lbl_s_note.setWordWrap(True)
         lbl_s_note.setStyleSheet("color: #64748b; font-size: 11px;")
         c_santa_l.addWidget(lbl_s_note)
@@ -4452,8 +4515,9 @@ class SnowmanSantaWindow(QMainWindow):
             cb.blockSignals(True)
             cb.setChecked(bool(val))
             cb.blockSignals(False)
+        ev_txt = "/m ev (Map 40)" if self.cmb_ev_cmd.currentIndex() == 0 else "/m evm (Map 65)"
         self.lbl_quick_defaults.setText(
-            f"Mặc định acc Tự do: Santa ({self.spn_dest_x.value()}, {self.spn_dest_y.value()}) • "
+            f"Mặc định: {ev_txt} • Santa ({self.spn_dest_x.value()}, {self.spn_dest_y.value()}) • "
             f"Lorencia ({self.spn_lor_x.value()}, {self.spn_lor_y.value()})"
         )
 
@@ -4566,8 +4630,8 @@ class SnowmanSantaWindow(QMainWindow):
         with self._cfg_lock:
             dx, dy, _, _ = resolve_char_santa_dest(char_name, self.cfg)
             lx, ly, _, _ = resolve_char_lorencia_dest(char_name, self.cfg)
+            ev_cmd, ev_target_map, _, _ = resolve_char_event_map(char_name, self.cfg)
             custom_rs_lv = self._get_custom_reset_lv_for_char(char_name)
-            ev_cmd = "/m ev" if int(self.cfg.get("ev_cmd_index", 0)) == 0 else "/m evm"
             party_groups_copy = [
                 {**g, "members": list(g.get("members") or [])}
                 for g in (self.cfg.get("party_groups") or [])
@@ -4580,6 +4644,7 @@ class SnowmanSantaWindow(QMainWindow):
             return {
                 "auto_move_ev": bool(self.cfg.get("auto_move_ev", True)),
                 "ev_cmd": ev_cmd,
+                "ev_target_map": ev_target_map,
                 "auto_confirm_yes": bool(self.cfg.get("auto_confirm_yes", True)),
                 "auto_helper_in_santa": bool(self.cfg.get("auto_helper_in_santa", True)),
                 "retry_ms": int(self.cfg.get("retry_ms", 1200)),
@@ -4773,13 +4838,20 @@ class SnowmanSantaWindow(QMainWindow):
         gcol = QColor(str(grp.get("color", "#38bdf8")))
         lead = str(grp.get("leader", "") or "").strip()
         is_lead_tag = " ★" if (lead and lead.lower() == char_name.strip().lower()) else ""
+        ev_mode = str(grp.get("ev_mode", "default") or "default").strip().lower()
+        ev_badge = " [EV]" if ev_mode == "ev" else (" [EVM]" if ev_mode == "evm" else "")
+        ev_tip = (
+            " • Event: /m ev (Map 40)"
+            if ev_mode == "ev"
+            else (" • Event: /m evm (Map 65 Master)" if ev_mode == "evm" else " • Event: mặc định chung")
+        )
         lor_tip = (
             f" • Bãi Lor riêng: ({grp.get('lor_x')}, {grp.get('lor_y')})"
             if grp.get("use_custom_lor")
             else " • Bãi Lor: chung"
         )
-        tip = f"Nhóm {gname} • Đích Santa (62): ({grp.get('santa_x')}, {grp.get('santa_y')}){lor_tip} (nhấp đúp để đổi nhóm)"
-        return f"● {gname}{is_lead_tag}", gcol, tip
+        tip = f"Nhóm {gname}{ev_tip} • Đích Santa (62): ({grp.get('santa_x')}, {grp.get('santa_y')}){lor_tip} (nhấp đúp để đổi nhóm)"
+        return f"● {gname}{ev_badge}{is_lead_tag}", gcol, tip
 
     def _fmt_dest_cell(self, char_name: str) -> tuple[str, QColor, str]:
         if not self.chk_enable_dest.isChecked():
@@ -4942,6 +5014,31 @@ class SnowmanSantaWindow(QMainWindow):
         if changed:
             self._refresh_dest_column()
 
+    def _on_inline_party_ev_mode_changed(self, group_id: str, ev_mode: str) -> None:
+        mode = str(ev_mode or "default").strip().lower()
+        if mode not in VALID_PARTY_EV_MODES:
+            mode = "default"
+        changed = False
+        gname = group_id
+        with self._cfg_lock:
+            for g in (self.cfg.get("party_groups") or []):
+                if g.get("id") == group_id:
+                    gname = str(g.get("name", group_id))
+                    if str(g.get("ev_mode", "default") or "default").strip().lower() != mode:
+                        g["ev_mode"] = mode
+                        changed = True
+                    break
+            if changed:
+                save_santa_config(self.cfg)
+        if changed:
+            self._refresh_dest_column()
+            desc = (
+                "/m ev (Map 40 - EV Thường)"
+                if mode == "ev"
+                else ("/m evm (Map 65 - EV Master)" if mode == "evm" else "mặc định chung")
+            )
+            self._append_log(f"[MultiPT] {gname} → đặt Map Event: {desc}.", "info")
+
     def _on_inline_party_leader_changed(self, group_id: str, leader_name: str) -> None:
         lead = str(leader_name or "").strip()
         changed = False
@@ -4958,8 +5055,8 @@ class SnowmanSantaWindow(QMainWindow):
             self._refresh_dest_column()
 
     def _on_party_table_double_click(self, row: int, col: int) -> None:
-        # Chỉ mở hộp thoại chỉnh sửa khi nhấp đúp vào tên PT (0) hoặc danh sách thành viên (4)
-        if col in (0, 4):
+        # Chỉ mở hộp thoại chỉnh sửa khi nhấp đúp vào tên PT (0) hoặc danh sách thành viên (5)
+        if col in (0, 5):
             self._on_edit_party_group()
 
     def _refresh_party_groups_ui(self) -> None:
@@ -4994,7 +5091,21 @@ class SnowmanSantaWindow(QMainWindow):
             it_name.setToolTip("Nhấp đúp để đổi tên, màu hoặc chọn thành viên")
             self.tbl_parties.setItem(r_idx, 0, it_name)
 
-            # Col 1: Tọa độ Map Santa (62) — Sửa trực tiếp inline + nút Lấy!
+            # Col 1: Map Event (EV Thường / EV Master / Mặc định) — Chọn trực tiếp inline!
+            cmb_ev = QComboBox()
+            cmb_ev.addItem("Mặc định", "default")
+            cmb_ev.addItem("EV (Map 40)", "ev")
+            cmb_ev.addItem("Master (Map 65)", "evm")
+            cur_ev = str(g.get("ev_mode", "default") or "default").strip().lower()
+            ev_i = cmb_ev.findData(cur_ev)
+            cmb_ev.setCurrentIndex(ev_i if ev_i >= 0 else 0)
+            cmb_ev.setToolTip("Chọn map Event Square riêng cho Party này (/m ev = Map 40, /m evm = Map 65 Master)")
+            cmb_ev.currentIndexChanged.connect(
+                lambda _i, g_id=gid, cb=cmb_ev: self._on_inline_party_ev_mode_changed(g_id, str(cb.currentData() or "default"))
+            )
+            self.tbl_parties.setCellWidget(r_idx, 1, cmb_ev)
+
+            # Col 2: Tọa độ Map Santa (62) — Sửa trực tiếp inline + nút Lấy!
             w_santa = QWidget()
             ls = QHBoxLayout(w_santa)
             ls.setContentsMargins(4, 2, 4, 2)
@@ -5030,9 +5141,9 @@ class SnowmanSantaWindow(QMainWindow):
             ls.addWidget(lbl_sy)
             ls.addWidget(spn_sy)
             ls.addWidget(btn_grab)
-            self.tbl_parties.setCellWidget(r_idx, 1, w_santa)
+            self.tbl_parties.setCellWidget(r_idx, 2, w_santa)
 
-            # Col 2: Bãi Lorencia (Map 0) riêng — Toggle + X/Y inline
+            # Col 3: Bãi Lorencia (Map 0) riêng — Toggle + X/Y inline
             w_lor = QWidget()
             ll = QHBoxLayout(w_lor)
             ll.setContentsMargins(4, 2, 4, 2)
@@ -5065,9 +5176,9 @@ class SnowmanSantaWindow(QMainWindow):
             ll.addWidget(chk_lor)
             ll.addWidget(spn_lx)
             ll.addWidget(spn_ly)
-            self.tbl_parties.setCellWidget(r_idx, 2, w_lor)
+            self.tbl_parties.setCellWidget(r_idx, 3, w_lor)
 
-            # Col 3: Chủ PT inline ComboBox
+            # Col 4: Chủ PT inline ComboBox
             members = list(g.get("members") or [])
             cmb_lead = QComboBox()
             cmb_lead.addItem("Tự động", "")
@@ -5079,9 +5190,9 @@ class SnowmanSantaWindow(QMainWindow):
             cmb_lead.currentIndexChanged.connect(
                 lambda _i, g_id=gid, cb=cmb_lead: self._on_inline_party_leader_changed(g_id, str(cb.currentData() or ""))
             )
-            self.tbl_parties.setCellWidget(r_idx, 3, cmb_lead)
+            self.tbl_parties.setCellWidget(r_idx, 4, cmb_lead)
 
-            # Col 4: Thành viên
+            # Col 5: Thành viên
             onl_cnt = sum(1 for m in members if m.strip().lower() in online_names_low)
             mem_preview = ", ".join(members) if members else "(chưa có thành viên — nhấp đúp để chọn)"
             it_mem = QTableWidgetItem(f"[{len(members)}/5 • {onl_cnt} onl]  {mem_preview}")
@@ -5089,9 +5200,9 @@ class SnowmanSantaWindow(QMainWindow):
                 QColor("#f87171") if len(members) > 5 else (QColor("#e2e8f0") if members else QColor("#64748b"))
             )
             it_mem.setToolTip(f"{mem_preview}\n(Nhấp đúp để thêm/bớt thành viên)")
-            self.tbl_parties.setItem(r_idx, 4, it_mem)
+            self.tbl_parties.setItem(r_idx, 5, it_mem)
 
-            # Col 5: Nút Chọn + Chạy/Dừng PT
+            # Col 6: Nút Chọn + Chạy/Dừng PT
             grp_pids = self._pids_for_party_group(gid)
             any_running = any(self.manager.is_running(p) for p in grp_pids)
             w_act = QWidget()
@@ -5110,7 +5221,7 @@ class SnowmanSantaWindow(QMainWindow):
             btn_run.clicked.connect(lambda checked=False, g_id=gid: self._on_toggle_party_group_run(g_id))
             la.addWidget(btn_sel)
             la.addWidget(btn_run, 1)
-            self.tbl_parties.setCellWidget(r_idx, 5, w_act)
+            self.tbl_parties.setCellWidget(r_idx, 6, w_act)
 
         if sel_row >= 0:
             self.tbl_parties.selectRow(sel_row)
@@ -5122,7 +5233,7 @@ class SnowmanSantaWindow(QMainWindow):
     def _refresh_party_run_buttons(self) -> None:
         for r_idx in range(self.tbl_parties.rowCount()):
             it = self.tbl_parties.item(r_idx, 0)
-            cell = self.tbl_parties.cellWidget(r_idx, 5)
+            cell = self.tbl_parties.cellWidget(r_idx, 6)
             btn = cell.findChild(QPushButton, "btnPartyRun") if cell is not None else None
             if not it or not isinstance(btn, QPushButton):
                 continue
@@ -5208,6 +5319,7 @@ class SnowmanSantaWindow(QMainWindow):
                 "id": "",
                 "name": f"Party {len(groups) + 1}",
                 "leader": "",
+                "ev_mode": "default",
                 "santa_x": sx,
                 "santa_y": sy,
                 "use_custom_lor": False,
@@ -5232,8 +5344,10 @@ class SnowmanSantaWindow(QMainWindow):
                             per.pop(k, None)
             self._save_party_groups(groups)
             self._switch_main_tab(self.TAB_OPS)
+            ev_m = str(new_grp.get("ev_mode", "default") or "default").lower()
+            ev_s = "/m ev (Map 40)" if ev_m == "ev" else ("/m evm (Map 65)" if ev_m == "evm" else "mặc định")
             self._append_log(
-                f"[MultiPT] Đã tạo {new_grp['name']} • Santa ({new_grp['santa_x']},{new_grp['santa_y']}) • {len(new_grp['members'])} thành viên.",
+                f"[MultiPT] Đã tạo {new_grp['name']} • Event: {ev_s} • Santa ({new_grp['santa_x']},{new_grp['santa_y']}) • {len(new_grp['members'])} thành viên.",
                 "ok",
             )
 
@@ -5269,8 +5383,10 @@ class SnowmanSantaWindow(QMainWindow):
                         if str(k).strip().lower() in upd_low:
                             per.pop(k, None)
             self._save_party_groups(new_list)
+            ev_m = str(updated.get("ev_mode", "default") or "default").lower()
+            ev_s = "/m ev (Map 40)" if ev_m == "ev" else ("/m evm (Map 65)" if ev_m == "evm" else "mặc định")
             self._append_log(
-                f"[MultiPT] Đã cập nhật {updated['name']} • Santa ({updated['santa_x']},{updated['santa_y']}) • {len(updated['members'])} thành viên.",
+                f"[MultiPT] Đã cập nhật {updated['name']} • Event: {ev_s} • Santa ({updated['santa_x']},{updated['santa_y']}) • {len(updated['members'])} thành viên.",
                 "ok",
             )
 
@@ -5428,8 +5544,14 @@ class SnowmanSantaWindow(QMainWindow):
         for pid in pids:
             self._on_account_state_changed(pid, "Đang khởi động...", "info")
         self._refresh_party_groups_ui()
+        ev_m = str(target.get("ev_mode", "default") or "default").lower()
+        ev_s = (
+            "/m ev (Map 40)"
+            if ev_m == "ev"
+            else ("/m evm (Map 65)" if ev_m == "evm" else ("/m ev" if int(self.cfg.get("ev_cmd_index", 0) or 0) == 0 else "/m evm"))
+        )
         self._append_log(
-            f"[MultiPT] Bắt đầu chạy {target['name']} ({len(pids)} acc) → Santa ({target['santa_x']},{target['santa_y']}).",
+            f"[MultiPT] Bắt đầu chạy {target['name']} ({len(pids)} acc) → {ev_s} → Santa ({target['santa_x']},{target['santa_y']}).",
             "ok",
         )
 

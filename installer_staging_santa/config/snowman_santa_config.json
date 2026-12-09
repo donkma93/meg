@@ -33,6 +33,7 @@
   "auto_pt_leader": "",
   "auto_pt_only_own": true,
   "auto_pt_max_dist": 16,
+  "party_groups": [],
   "eco_fps_enabled": true,
   "eco_fps_limit": 15,
   "eco_ram_trim_enabled": true,

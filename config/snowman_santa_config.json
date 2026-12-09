@@ -16,7 +16,10 @@
   "per_account_reset_level": {
     "kichi1pro": 390,
     "v1otex": 390,
-    "frex4t": 390
+    "frex4t": 400,
+    "ELFFOOD": 380,
+    "v2texo": 390,
+    "topdlVN": 380
   },
   "return_santa_level": 10,
   "lorencia_x": 74,
@@ -27,10 +30,10 @@
   "stat_mode": "custom",
   "stat_ratio": {
     "str": 30,
-    "agi": 40,
+    "agi": 30,
     "vit": 0,
     "ene": 30,
-    "cmd": 0
+    "cmd": 10
   },
   "auto_pt_enabled": true,
   "auto_pt_scope": "santa_only",
@@ -42,15 +45,18 @@
       "id": "pt_205120",
       "name": "Party 1",
       "leader": "",
+      "ev_mode": "default",
       "santa_x": 199,
       "santa_y": 161,
       "use_custom_lor": false,
       "lor_x": 74,
       "lor_y": 140,
       "members": [
-        "frex4t",
+        "v2texo",
         "kichi1pro",
-        "v1otex"
+        "dsl01",
+        "v1otex",
+        "topdlVN"
       ],
       "color": "#38bdf8"
     }

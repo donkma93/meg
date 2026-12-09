@@ -424,6 +424,54 @@ class TestMultiPartyGroupsAndCoords(unittest.TestCase):
         scripts[201].exports_sync.queue_party_invite.assert_called_once_with("B2")
         scripts[202].exports_sync.mark_expected_party_invite.assert_called_once_with(10000)
 
+    def test_normalize_sanitizes_ev_mode(self):
+        raw = [
+            {"id": "pt_1", "name": "Party 1", "ev_mode": "EV", "members": ["A1"]},
+            {"id": "pt_2", "name": "Party 2", "ev_mode": " evm ", "members": ["B1"]},
+            {"id": "pt_3", "name": "Party 3", "ev_mode": "invalid_xyz", "members": ["C1"]},
+            {"id": "pt_4", "name": "Party 4", "members": ["D1"]},
+        ]
+        norm = santa.normalize_party_groups(raw)
+        assert [g["ev_mode"] for g in norm] == ["ev", "evm", "default", "default"]
+
+    def test_event_map_resolution_per_party_and_global_fallback(self):
+        cfg = {
+            "ev_cmd_index": 0,  # Global default = /m ev (Map 40)
+            "party_groups": [
+                {"id": "pt_1", "name": "Party 1", "ev_mode": "ev", "members": ["A1", "A2"]},
+                {"id": "pt_2", "name": "Party 2", "ev_mode": "evm", "members": ["B1", "B2"]},
+                {"id": "pt_3", "name": "Party 3", "ev_mode": "default", "members": ["C1"]},
+            ],
+        }
+        cmd1, map1, src1, grp1 = santa.resolve_char_event_map("a1", cfg)
+        assert (cmd1, map1, src1) == ("/m ev", 40, "party") and grp1["id"] == "pt_1"
+
+        cmd2, map2, src2, grp2 = santa.resolve_char_event_map("B2", cfg)
+        assert (cmd2, map2, src2) == ("/m evm", 65, "party") and grp2["id"] == "pt_2"
+
+        cmd3, map3, src3, grp3 = santa.resolve_char_event_map("C1", cfg)
+        assert (cmd3, map3, src3) == ("/m ev", 40, "default") and grp3["id"] == "pt_3"
+
+        cmd4, map4, src4, grp4 = santa.resolve_char_event_map("SoloX", cfg)
+        assert (cmd4, map4, src4) == ("/m ev", 40, "default") and grp4 is None
+
+        # Switch global default to /m evm (Map 65): Party 1 still stays /m ev (Map 40),
+        # Party 2 stays /m evm (Map 65), Party 3 & SoloX switch to /m evm (Map 65).
+        cfg["ev_cmd_index"] = 1
+        assert santa.resolve_char_event_map("A1", cfg)[:3] == ("/m ev", 40, "party")
+        assert santa.resolve_char_event_map("B1", cfg)[:3] == ("/m evm", 65, "party")
+        assert santa.resolve_char_event_map("C1", cfg)[:3] == ("/m evm", 65, "default")
+        assert santa.resolve_char_event_map("SoloX", cfg)[:3] == ("/m evm", 65, "default")
+
+    def test_auto_split_preserves_existing_ev_mode(self):
+        existing = [
+            {"id": "pt_1", "name": "PT EV", "ev_mode": "ev", "santa_x": 225, "santa_y": 198, "members": ["Old1"]},
+            {"id": "pt_2", "name": "PT Master", "ev_mode": "evm", "santa_x": 160, "santa_y": 120, "members": ["Old2"]},
+        ]
+        chars = [f"Char{i}" for i in range(1, 13)]
+        res = santa.auto_split_accounts_into_parties(chars, existing)
+        assert [g["ev_mode"] for g in res] == ["ev", "evm", "default"]
+
 
 class TestAntiDisconnectPacketSafety(unittest.TestCase):
     def test_no_illegal_d00a_and_safe_rate_limits_in_frida_js(self):
