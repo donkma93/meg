@@ -380,6 +380,215 @@ console.log("MOSS_DRAGON_WEAPON_RULE_OK");
         self.assertEqual(proc.returncode, 0, f"Node test failed:\n{proc.stderr}\n{proc.stdout}")
         self.assertIn("MOSS_DRAGON_WEAPON_RULE_OK", proc.stdout)
 
+    def test_moss_workflow_group1_and_group2_improvements(self):
+        import threading
+        import time
+        from unittest import mock
+        from meg_dashboard_core import SlotController
+
+        ctrl = SlotController.__new__(SlotController)
+        ctrl.slot_idx = 1
+        ctrl.char_name = "TestMoss"
+        ctrl.assigned_pid = 12345
+        ctrl.engine = None
+        ctrl.moss_category = 0
+        ctrl.moss_auto_clean = True
+        ctrl.moss_running = True
+        ctrl.moss_paused_worker = True
+        ctrl.moss_worker_thread = None
+        ctrl.moss_initial_slots = {12, 13}
+        ctrl._moss_last_sell_fallback_ts = 0.0
+        ctrl._moss_last_sell_had_progress = True
+        ctrl._moss_resume_train_on_exit = True
+        ctrl.app = mock.MagicMock()
+        ctrl.app.running = True
+        ctrl.start_auto = mock.MagicMock()
+
+        # 1. Safe-zone detection (Elbeland map 51, merchant closed -> True; merchant open -> False)
+        fake_eng = mock.MagicMock()
+        fake_eng.is_merchant_open.return_value = False
+        fake_eng.get_player_info.return_value = {"mapId": 51, "x": 22, "y": 225}
+        assert ctrl._is_moss_safe_zone(fake_eng) is True
+        fake_eng.is_merchant_open.return_value = True
+        assert ctrl._is_moss_safe_zone(fake_eng) is False
+        fake_eng.is_merchant_open.return_value = False
+        fake_eng.get_player_info.return_value = {"mapId": 0, "x": 125, "y": 125}
+        assert ctrl._is_moss_safe_zone(fake_eng) is False
+
+        # 2. Actionable slots exclude moss_initial_slots & effective free uses mainFree
+        inv = {
+            "free": 130,
+            "mainFree": 4,
+            "junkSlots": [{"slot": 12}, {"slot": 20}],
+            "mossPlusSlots": [{"slot": 13}, {"slot": 25}, {"slot": 20}],
+        }
+        assert ctrl._extract_actionable_moss_slots(inv) == [20, 25]
+        assert ctrl._effective_moss_free_slots(inv) == 4
+        # Only pre-existing junk -> actionable is empty (won't walk to Rhea for 0 items)
+        inv_only_init = {"free": 6, "mainFree": 6, "junkSlots": [{"slot": 12}], "mossPlusSlots": [{"slot": 13}]}
+        assert ctrl._extract_actionable_moss_slots(inv_only_init) == []
+
+        # 3. Adaptive sell fallback cooldown: 4s after success vs 20s after 0-sold failure
+        ctrl.sell_moss_items_at_merchant = mock.MagicMock(return_value=True)
+        assert ctrl._moss_try_sell_fallback(fake_eng) is True
+        assert ctrl._moss_last_sell_had_progress is True
+        # 6s later -> allowed (> 4s) because previous sell succeeded!
+        ctrl._moss_last_sell_fallback_ts = time.time() - 6.0
+        ctrl.sell_moss_items_at_merchant = mock.MagicMock(return_value=False)
+        assert ctrl._moss_try_sell_fallback(fake_eng) is False
+        assert ctrl._moss_last_sell_had_progress is False
+        # 6s after a 0-sold failure -> blocked (< 20s)!
+        ctrl._moss_last_sell_fallback_ts = time.time() - 6.0
+        ctrl.sell_moss_items_at_merchant = mock.MagicMock(return_value=True)
+        assert ctrl._moss_try_sell_fallback(fake_eng) is False
+
+        # 4. stop_moss while worker thread is alive must NOT race/steal moss_paused_worker
+        ctrl.app.after.reset_mock()
+        gate = threading.Event()
+        alive_t = threading.Thread(target=lambda: gate.wait(2.0), daemon=True)
+        alive_t.start()
+        try:
+            ctrl.moss_running = True
+            ctrl.moss_paused_worker = True
+            ctrl.moss_worker_thread = alive_t
+            ctrl.stop_moss(resume_train=True)
+            assert ctrl.moss_running is False
+            assert ctrl.moss_paused_worker is True  # left for _worker finally!
+            assert ctrl._moss_resume_train_on_exit is True
+            ctrl.app.after.assert_not_called()
+        finally:
+            gate.set()
+            alive_t.join(timeout=1.0)
+
+        # 5. Source-level check: sell_moss_items_at_merchant returns bool(total_sold > 0)
+        core_src = Path(ROOT / "meg_dashboard_core.py").read_text(encoding="utf-8")
+        assert "return bool(total_sold > 0)" in core_src
+
+    def test_moss_must_sell_all_junk_before_returning_to_npc(self):
+        from unittest import mock
+        import meg_dashboard_core as mdc
+        from meg_dashboard_core import SlotController
+
+        def _make_ctrl():
+            ctrl = SlotController.__new__(SlotController)
+            ctrl.slot_idx = 1
+            ctrl.char_name = "StrictSell"
+            ctrl.assigned_pid = 12345
+            ctrl.engine = None
+            ctrl.moss_category = 0
+            ctrl.moss_auto_clean = True
+            ctrl.moss_clean_equipment_trash = True
+            ctrl.moss_sell_excellent = True
+            ctrl.moss_ignore_junk_type = False
+            ctrl.moss_running = True
+            ctrl._manual_selling = False
+            ctrl.moss_initial_slots = {12}
+            ctrl.moss_rolled_slots = {20, 21, 22, 23, 24, 25, 30}  # slot 30 is protected Divine Sword!
+            ctrl.app = mock.MagicMock()
+            ctrl.app.running = True
+            ctrl._move_back_to_moss = mock.MagicMock(return_value=True)
+            return ctrl
+
+        with mock.patch.object(mdc.time, "sleep", lambda *a, **kw: None):
+            # Case A: 6 junk items sold 1-per-round across 6 rounds (> old 4-round cap!) + slot 30 is protected
+            # -> MUST sell ALL 6 before calling _move_back_to_moss and returning True!
+            ctrl_a = _make_ctrl()
+            junk_bag = [20, 21, 22, 23, 24, 25]
+            eng_a = mock.MagicMock()
+            eng_a.is_ready = True
+            eng_a.is_moss_open.return_value = False
+            eng_a.get_player_info.return_value = {"mapId": 51, "x": 30, "y": 235, "tileX": 30, "tileY": 235}
+            eng_a.find_merchant_npc.return_value = {"found": True, "name": "Rhea", "x": 29, "y": 236}
+            eng_a.is_merchant_open.return_value = True
+
+            def _inv_a(**kw):
+                return {
+                    "junkSlots": [{"slot": 12}] + [{"slot": s} for s in junk_bag],
+                    "mossPlusSlots": [],
+                    "keptSlots": [{"slot": 30, "name": "Divine Sword"}],
+                }
+
+            def _sell_a(**kw):
+                if junk_bag:
+                    s = junk_bag.pop(0)
+                    return {"sold": 1, "items": [{"slot": s, "name": "Dragon Spear", "level": 6, "exc": 1}], "candidates": len(junk_bag) + 1, "remaining": len(junk_bag)}
+                return {"sold": 0, "items": [], "candidates": 0, "remaining": 0}
+
+            eng_a.get_inventory_summary.side_effect = _inv_a
+            eng_a.sell_moss_plus_items.side_effect = _sell_a
+
+            ok_a = ctrl_a.sell_moss_items_at_merchant(eng_a)
+            assert ok_a is True
+            assert junk_bag == []  # 100% sold across 6 rounds!
+            ctrl_a._move_back_to_moss.assert_called_once_with(eng_a)
+
+            # Case B: Unsold junk STILL remains after both Rhea & Silvia -> MUST NOT call _move_back_to_moss & return False!
+            ctrl_b = _make_ctrl()
+            stuck_bag = [20, 21]
+            eng_b = mock.MagicMock()
+            eng_b.is_ready = True
+            eng_b.is_moss_open.return_value = False
+            eng_b.get_player_info.return_value = {"mapId": 51, "x": 30, "y": 235, "tileX": 30, "tileY": 235}
+            eng_b.find_merchant_npc.return_value = {"found": True, "name": "Rhea", "x": 29, "y": 236}
+            eng_b.is_merchant_open.return_value = True
+            eng_b.get_inventory_summary.side_effect = lambda **kw: {
+                "junkSlots": [{"slot": s} for s in stuck_bag],
+                "mossPlusSlots": [],
+                "keptSlots": [],
+            }
+            # First call sells slot 20, slot 21 stays stuck unsellable at both Rhea and Silvia
+            def _sell_b(**kw):
+                if 20 in stuck_bag:
+                    stuck_bag.remove(20)
+                    return {"sold": 1, "items": [{"slot": 20, "name": "Dragon Spear", "level": 5, "exc": 0}], "candidates": 2, "remaining": 1}
+                return {"sold": 0, "items": [], "candidates": 1, "remaining": 1, "error": "server_not_confirm"}
+
+            eng_b.sell_moss_plus_items.side_effect = _sell_b
+
+            ok_b = ctrl_b.sell_moss_items_at_merchant(eng_b)
+            assert ok_b is False
+            assert stuck_bag == [21]
+            # CRITICAL: Must NEVER move back to Moss when slot 21 is still unsold!
+            ctrl_b._move_back_to_moss.assert_not_called()
+
+            # Case C: Rhea fails to open shop -> automatically fails over to Silvia, sells all, THEN returns to Moss!
+            ctrl_c = _make_ctrl()
+            bag_c = [20, 21]
+            pos_state = {"x": 30, "y": 235, "at_silvia": False}
+            eng_c = mock.MagicMock()
+            eng_c.is_ready = True
+            eng_c.is_moss_open.return_value = False
+
+            def _start_move_c(tx, ty, helper=False):
+                pos_state["x"] = tx
+                pos_state["y"] = ty
+                if tx == 44 and ty == 229:
+                    pos_state["at_silvia"] = True
+
+            eng_c.start_auto_move.side_effect = _start_move_c
+            eng_c.get_player_info.side_effect = lambda: {"mapId": 51, "x": pos_state["x"], "y": pos_state["y"], "tileX": pos_state["x"], "tileY": pos_state["y"]}
+            eng_c.find_merchant_npc.side_effect = lambda: {"found": True, "name": "Silvia" if pos_state["at_silvia"] else "Rhea", "x": pos_state["x"], "y": pos_state["y"]}
+            # Rhea refuses to open, Silvia opens cleanly!
+            eng_c.is_merchant_open.side_effect = lambda: pos_state["at_silvia"]
+            eng_c.get_inventory_summary.side_effect = lambda **kw: {
+                "junkSlots": [{"slot": s} for s in bag_c],
+                "mossPlusSlots": [],
+                "keptSlots": [],
+            }
+
+            def _sell_c(**kw):
+                sold_now = list(bag_c)
+                bag_c.clear()
+                return {"sold": len(sold_now), "items": [{"slot": s, "name": "Dragon Spear", "level": 5, "exc": 1} for s in sold_now], "candidates": len(sold_now), "remaining": 0}
+
+            eng_c.sell_moss_plus_items.side_effect = _sell_c
+
+            ok_c = ctrl_c.sell_moss_items_at_merchant(eng_c)
+            assert ok_c is True
+            assert pos_state["at_silvia"] is True
+            assert bag_c == []
+            ctrl_c._move_back_to_moss.assert_called_once_with(eng_c)
+
     def test_zero_offset_leak_gate_still_passes(self):
         import build_secure_release
         assert build_secure_release.audit_zero_offset_leaks() is True

@@ -1980,7 +1980,8 @@ class DashboardAppQt(QMainWindow):
         delay = int(opts.get("delay_ms", 1000) or 1000)
         cnt = 0
         for c in self.controllers:
-            if not getattr(c, "moss_enabled", True):
+            # Khi đổi 3 checkbox toàn cục (flags_only=True), đồng bộ cho MỌI slot để slot tích mới không bị lệch cờ
+            if not flags_only and not getattr(c, "moss_enabled", True):
                 continue
             c.moss_auto_clean = auto_clean
             c.moss_clean_equipment_trash = clean_equip
@@ -1996,8 +1997,9 @@ class DashboardAppQt(QMainWindow):
             except Exception:
                 pass
             cnt += 1
-        exc_lbl = " · Bán Exce (trừ Rồng): BẬT" if sell_exc else " · Bán Exce: TẮT"
-        self.append_moss_log(f"⚡ Đã cập nhật cấu hình Moss cho {cnt} slot đã chọn{exc_lbl}.")
+        exc_lbl = " · Bán Exce (trừ Set Rồng): BẬT" if sell_exc else " · Bán Exce: TẮT"
+        scope_lbl = "toàn bộ" if flags_only else "đã chọn"
+        self.append_moss_log(f"⚡ Đã cập nhật cấu hình Moss cho {cnt} slot ({scope_lbl}){exc_lbl}.")
 
     def on_moss_slot_category_changed(self, slot_idx: int, cat_name: str):
         if 1 <= slot_idx <= len(self.controllers):
@@ -2030,7 +2032,7 @@ class DashboardAppQt(QMainWindow):
         if getattr(c, "moss_running", False):
             c.stop_moss()
         else:
-            c.start_moss()
+            threading.Thread(target=c.start_moss, name=f"MossToggleSlot_{c.slot_idx}", daemon=True).start()
 
     def on_moss_row_action(self, slot_idx: int, action: str):
         if not (1 <= slot_idx <= len(self.controllers)):
@@ -2193,6 +2195,14 @@ class DashboardAppQt(QMainWindow):
                 pass
         elif event_type == "moss":
             ctrl.moss_enabled = is_enabled
+            if is_enabled and self.moss_view:
+                try:
+                    ctrl.moss_auto_clean = bool(self.moss_view.cb_auto_clean.isChecked())
+                    ctrl.moss_clean_equipment_trash = bool(self.moss_view.cb_clean_equip.isChecked())
+                    if hasattr(self.moss_view, "cb_sell_exc"):
+                        ctrl.moss_sell_excellent = bool(self.moss_view.cb_sell_exc.isChecked())
+                except Exception:
+                    pass
             try:
                 cfg = ConfigPersistenceManager.load_moss_schedule_config()
                 ConfigPersistenceManager.save_moss_schedule_config(

@@ -1830,6 +1830,10 @@ class SlotController:
         self.moss_clean_equipment_trash: bool = True
         self.moss_sell_excellent: bool = True
         self._moss_last_sell_fallback_ts: float = 0.0
+        self._moss_last_sell_had_progress: bool = True
+        self._moss_resume_train_on_exit: bool = True
+        self._moss_moving_to_npc: bool = False
+        self._moss_start_lock = threading.Lock()
         self.moss_rolls_count: int = 0
         self.moss_running: bool = False
         self.moss_worker_thread: Optional[threading.Thread] = None
@@ -2527,49 +2531,77 @@ class SlotController:
             )
 
     def start_moss(self) -> bool:
-        """Kích hoạt Auto Quay Moss cho riêng slot này theo cấu hình đã cài đặt."""
-        if self.moss_running:
-            return True
+        """Kích hoạt Auto Quay Moss cho riêng slot này theo cấu hình đã cài đặt (non-blocking, an toàn luồng)."""
+        lock = getattr(self, "_moss_start_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._moss_start_lock = lock
 
-        if license_client and not license_client.has_license_module("moss"):
-            self.app.append_moss_log(f"[Slot {self.slot_idx:02d}] ❌ Bản quyền chưa kích hoạt Module Moss Merchant!")
-            return False
+        with lock:
+            if self.moss_running:
+                return True
 
-        if not self.assigned_pid or not psutil.pid_exists(self.assigned_pid):
-            self.app.append_moss_log(f"[Slot {self.slot_idx:02d}] ⚠️ Chưa kết nối Game hoặc Game đã thoát!")
-            return False
+            if license_client and not license_client.has_license_module("moss"):
+                self.app.after(0, lambda s=self.slot_idx: self.app.append_moss_log(
+                    f"[Slot {s:02d}] ❌ Bản quyền chưa kích hoạt Module Moss Merchant!"
+                ))
+                return False
 
-        eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if MegDirectEngine else None)
-        if not eng:
-            self.app.append_moss_log(f"[Slot {self.slot_idx:02d}] ❌ Không tìm thấy Direct Engine!")
-            return False
-        if not eng.is_ready:
-            eng.attach()
+            if not self.assigned_pid or not psutil.pid_exists(self.assigned_pid):
+                self.app.after(0, lambda s=self.slot_idx: self.app.append_moss_log(
+                    f"[Slot {s:02d}] ⚠️ Chưa kết nối Game hoặc Game đã thoát!"
+                ))
+                return False
 
-        # 1. Tạm dừng Auto Train nếu đang chạy để tránh xung đột di chuyển / giữ bãi
-        if self.worker or self.auto_requested:
-            self.moss_paused_worker = True
-            self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] ⏸️ Tạm dừng Auto Train để quay Moss...")
-            self.stop_auto("Tạm dừng Auto Train để quay Moss", trigger_by="EVENT")
-            time.sleep(0.3)
+            eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if MegDirectEngine else None)
+            if not eng:
+                self.app.after(0, lambda s=self.slot_idx: self.app.append_moss_log(
+                    f"[Slot {s:02d}] ❌ Không tìm thấy Direct Engine!"
+                ))
+                return False
 
-        # 2. Tắt MuHelper nếu đang bật để không gây gián đoạn
-        if eng.is_helper_active(force_refresh=True):
-            self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] ⚔️ Đang tạm tắt MuHelper...")
-            eng.stop_helper()
-            time.sleep(0.2)
+            self.moss_running = True
+            self._moss_sell_escalated = False
+            self._moss_last_sell_fallback_ts = 0.0
+            self._moss_last_sell_had_progress = True
+            self._moss_resume_train_on_exit = True
 
-        self.moss_running = True
-        self._moss_sell_escalated = False
-        self._moss_last_sell_fallback_ts = 0.0
-        self.app.update_moss_slot_ui_state(self.slot_idx, is_running=True)
+        self.app.after(0, lambda s=self.slot_idx: self.app.update_moss_slot_ui_state(s, is_running=True))
         cat_name = self.app.get_moss_cat_name(self.moss_category)
-        self.app.append_moss_log(
-            f"[Slot {self.slot_idx:02d} - {self.char_name}] ▶️ BẮT ĐẦU AUTO QUAY: {cat_name} | Delay {self.moss_delay_ms}ms"
-        )
+        self.app.after(0, lambda s=self.slot_idx, c=self.char_name, cn=cat_name, d=self.moss_delay_ms: self.app.append_moss_log(
+            f"[Slot {s:02d} - {c}] ▶️ BẮT ĐẦU AUTO QUAY: {cn} | Delay {d}ms"
+        ))
 
         def _worker():
             try:
+                # 0. Nếu luồng move_to_moss_elbeland (chạy trước giờ mở 15-30s) đang di chuyển -> chờ tối đa 8s để tránh 2 luồng đè nhau
+                if getattr(self, "_moss_moving_to_npc", False):
+                    t_wait_mv = time.time()
+                    while self.moss_running and getattr(self, "_moss_moving_to_npc", False) and (time.time() - t_wait_mv < 8.0):
+                        time.sleep(0.2)
+                    if not self.moss_running:
+                        return
+
+                if not eng.is_ready:
+                    eng.attach()
+
+                # 1. Tạm dừng Auto Train nếu đang chạy để tránh xung đột di chuyển / giữ bãi
+                if self.worker or self.auto_requested:
+                    self.moss_paused_worker = True
+                    self.app.after(0, lambda s=self.slot_idx, c=self.char_name: self.app.append_moss_log(
+                        f"[Slot {s:02d} - {c}] ⏸️ Tạm dừng Auto Train để quay Moss..."
+                    ))
+                    self.stop_auto("Tạm dừng Auto Train để quay Moss", trigger_by="EVENT")
+                    time.sleep(0.3)
+
+                # 2. Tắt MuHelper nếu đang bật để không gây gián đoạn
+                if eng.is_ready and eng.is_helper_active(force_refresh=True):
+                    self.app.after(0, lambda s=self.slot_idx, c=self.char_name: self.app.append_moss_log(
+                        f"[Slot {s:02d} - {c}] ⚔️ Đang tạm tắt MuHelper..."
+                    ))
+                    eng.stop_helper()
+                    time.sleep(0.2)
+
                 _run_moss_loop()
             except Exception as e_worker:
                 self.app.after(0, lambda s=self.slot_idx, err=e_worker: self.app.append_moss_log(
@@ -2580,23 +2612,23 @@ class SlotController:
                 if eng and eng.is_ready:
                     try:
                         eng.reset_moss_ui(self.moss_category)
+                        eng.close_moss()
+                        eng.unlock_character_and_inventory()
                     except Exception:
                         pass
-                self.app.after(0, lambda: self.app.update_moss_slot_ui_state(self.slot_idx, is_running=False))
+                self.app.after(0, lambda s=self.slot_idx: self.app.update_moss_slot_ui_state(s, is_running=False))
 
-                # Khôi phục Auto Train nếu trước đó bị tạm dừng bởi sự kiện Moss
+                # Khôi phục Auto Train DUY NHẤT sau khi _run_moss_loop() (và mọi phiên bán NPC) đã thoát hoàn toàn
                 if getattr(self, "moss_paused_worker", False):
                     self.moss_paused_worker = False
-                    def _resume_train():
-                        if eng and eng.is_ready:
-                            try:
-                                eng.close_moss()
-                                eng.unlock_character_and_inventory()
-                            except Exception:
-                                pass
-                        self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] 🔄 Tự động khôi phục Auto Train quay lại bãi train...")
-                        self.start_auto()
-                    self.app.after(1000, _resume_train)
+                    should_resume = bool(getattr(self, "_moss_resume_train_on_exit", True))
+                    if should_resume and self.assigned_pid and getattr(self.app, "running", True):
+                        def _resume_train():
+                            if not self.assigned_pid or not getattr(self.app, "running", True):
+                                return
+                            self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] 🔄 Tự động khôi phục Auto Train quay lại bãi train...")
+                            self.start_auto()
+                        self.app.after(600, _resume_train)
 
         def _run_moss_loop():
             consecutive_fails = 0
@@ -2733,95 +2765,89 @@ class SlotController:
                 cat = int(getattr(self, "moss_category", 0) or 0)
                 min_slots_needed = 8 if cat in [0, 1, 2, 3, 4] else (6 if cat in [6, 8] else 2)
 
-                # 1. Proactive auto-clean: Kiểm tra hòm đồ trước khi quay
+                # 1. Proactive auto-clean: Kiểm tra hòm đồ trước khi quay (tái sử dụng làm inv_before để giảm quét RAM)
+                inv_reusable_before = None
+                clean_equip = bool(getattr(self, "moss_clean_equipment_trash", True))
+                sell_exc = bool(getattr(self, "moss_sell_excellent", True))
+                eff_cat_clean = -1 if clean_equip else self.moss_category
+                eff_max_lvl = 7 if sell_exc else int(getattr(self, "moss_max_junk_level", 6) or 6)
+
                 if self.moss_auto_clean and eng and eng.is_ready:
                     try:
-                        clean_equip = bool(getattr(self, "moss_clean_equipment_trash", True))
                         inv = eng.get_inventory_summary(
-                            category=self.moss_category,
-                            max_junk_level=int(getattr(self, "moss_max_junk_level", 6) or 6),
-                            clean_equipment_trash=clean_equip
+                            category=eff_cat_clean,
+                            max_junk_level=eff_max_lvl,
+                            clean_equipment_trash=clean_equip,
+                            allow_excellent=sell_exc,
                         )
                         if inv and not inv.get("error"):
-                            free_slots = int(inv.get("free", 64))
-                            junk_count = int(inv.get("junkCount", 0))
-                            moss_plus = int(inv.get("mossPlusCount", 0))
+                            inv_reusable_before = inv
+                            eff_free = self._effective_moss_free_slots(inv)
+                            actionable_slots = self._extract_actionable_moss_slots(inv)
 
-                            # Nếu còn ít ô trống và có đồ rác thường (+0..+6 thuộc danh mục Moss hoặc quần áo/vũ khí rác) -> dọn an toàn
-                            if free_slots < (min_slots_needed + 4) and junk_count > 0:
-                                equip_tag = " (kèm quần áo/vũ khí rác)" if clean_equip else ""
-                                self.app.after(0, lambda s=self.slot_idx, f=free_slots, j=junk_count, eq=equip_tag: self.app.append_moss_log(
-                                    f"[Slot {s:02d} - {self.char_name}] 🧹 Hòm đồ sắp đầy (còn {f} ô). Tự động dọn {j} món đồ rác Moss{eq}..."
-                                ))
-                                c_res = eng.clean_inventory_junk(
-                                    "auto",
-                                    protected_slots=list(self.moss_initial_slots),
-                                    category=self.moss_category,
-                                    include_extended=True,
-                                    max_junk_level=int(getattr(self, "moss_max_junk_level", 6) or 6),
-                                    ignore_type_heuristics=bool(getattr(self, "moss_ignore_junk_type", False)),
-                                    clean_equipment_trash=clean_equip,
-                                )
-                                cleaned = int(c_res.get("cleaned", 0) or 0)
-                                reason = str(c_res.get("reason", "") or "")
-                                dropped_n = int(c_res.get("dropped", 0) or 0)
-                                sold_n = int(c_res.get("sold", 0) or 0)
-                                equip_log = " (+ quần áo, vũ khí rác)" if clean_equip else ""
-                                self.app.after(0, lambda s=self.slot_idx, c=cleaned, d=dropped_n, sl=sold_n, r=reason, eq=equip_log: self.app.append_moss_log(
-                                    f"[Slot {s:02d} - {self.char_name}] 🗑️ Đã dọn {c} món rác Moss{eq} (vứt {d}, bán {sl}, kết quả: {r}). "
-                                    f"Bảo vệ: Divine/Rồng/Exc/Socket/Set/Đồ >= +7/Ngọc."
-                                ))
-                                if cleaned == 0 and reason in ("drop_blocked", "merchant_closed", "server_rejected", "send_failed"):
-                                    self._moss_log_disposal_failure(c_res)
-                                    if self._moss_try_sell_fallback(eng):
-                                        time.sleep(0.3)
-                                        inv = eng.get_inventory_summary(category=self.moss_category, max_junk_level=int(getattr(self, "moss_max_junk_level", 6) or 6), clean_equipment_trash=clean_equip)
-                                        if inv and not inv.get("error"):
-                                            free_slots = int(inv.get("free", 64))
-                                            junk_count = int(inv.get("junkCount", 0))
-                                time.sleep(0.3)
-                                inv = eng.get_inventory_summary(category=self.moss_category, max_junk_level=int(getattr(self, "moss_max_junk_level", 6) or 6), clean_equipment_trash=clean_equip)
-                                if inv and not inv.get("error"):
-                                    free_slots = int(inv.get("free", 64))
-                                    junk_count = int(inv.get("junkCount", 0))
-
-                            # Nếu vẫn thiếu ô trống nhưng còn đồ +7 / Exce rác (không vứt được tại chỗ) -> tự động chạy ra Rhea bán!
-                            if free_slots < (min_slots_needed + 4) and junk_count == 0:
-                                has_sellable_trash = (moss_plus > 0)
-                                if not has_sellable_trash:
-                                    try:
-                                        sell_exc_chk = bool(getattr(self, "moss_sell_excellent", True))
-                                        eff_cat_chk = -1 if clean_equip else self.moss_category
-                                        inv_sell_chk = eng.get_inventory_summary(
-                                            category=eff_cat_chk,
-                                            max_junk_level=7,
-                                            clean_equipment_trash=clean_equip,
-                                            allow_excellent=sell_exc_chk,
-                                        )
-                                        if inv_sell_chk and not inv_sell_chk.get("error"):
-                                            cands_sell = inv_sell_chk.get("junkSlots", []) + inv_sell_chk.get("mossPlusSlots", [])
-                                            for it_s in cands_sell:
-                                                sl_s = it_s.get("slot")
-                                                if sl_s is not None and int(sl_s) not in self.moss_initial_slots:
-                                                    has_sellable_trash = True
-                                                    break
-                                    except Exception:
-                                        pass
-                                if has_sellable_trash and self._moss_try_sell_fallback(eng):
-                                    time.sleep(0.3)
-                                    inv = eng.get_inventory_summary(
-                                        category=self.moss_category,
-                                        max_junk_level=int(getattr(self, "moss_max_junk_level", 6) or 6),
+                            # Nếu Hòm Chính (hoặc tổng hòm) sắp hết chỗ và có đồ rác thực sự mới quay (đã trừ moss_initial_slots)
+                            if eff_free < (min_slots_needed + 4) and len(actionable_slots) > 0:
+                                inv_reusable_before = None
+                                in_safe_elbeland = self._is_moss_safe_zone(eng)
+                                if in_safe_elbeland:
+                                    # Đứng ở Elbeland safe-zone (NPC Moss) -> bỏ qua thử vứt C1:23 (luôn bị server chặn), đi thẳng ra NPC Rhea/Silvia bán sạch!
+                                    self.app.after(0, lambda s=self.slot_idx, f=eff_free, cnt=len(actionable_slots): self.app.append_moss_log(
+                                        f"[Slot {s:02d} - {self.char_name}] 💰 Hòm chính sắp đầy (còn {f} ô, {cnt} món rác Moss) -> chạy thẳng ra NPC Rhea bán sạch..."
+                                    ))
+                                    if self._moss_try_sell_fallback(eng, force_wait_cooldown=True):
+                                        time.sleep(0.25)
+                                else:
+                                    equip_tag = " (kèm quần áo/vũ khí rác)" if clean_equip else ""
+                                    self.app.after(0, lambda s=self.slot_idx, f=eff_free, j=len(actionable_slots), eq=equip_tag: self.app.append_moss_log(
+                                        f"[Slot {s:02d} - {self.char_name}] 🧹 Hòm đồ sắp đầy (còn {f} ô). Tự động dọn {j} món đồ rác Moss{eq}..."
+                                    ))
+                                    c_res = eng.clean_inventory_junk(
+                                        "auto",
+                                        protected_slots=list(self.moss_initial_slots),
+                                        category=eff_cat_clean,
+                                        include_extended=True,
+                                        max_junk_level=eff_max_lvl,
+                                        ignore_type_heuristics=bool(getattr(self, "moss_ignore_junk_type", False)),
                                         clean_equipment_trash=clean_equip,
+                                        allow_excellent=sell_exc,
                                     )
-                                    if inv and not inv.get("error"):
-                                        free_slots = int(inv.get("free", 64))
-                                        junk_count = int(inv.get("junkCount", 0))
+                                    cleaned = int(c_res.get("cleaned", 0) or 0)
+                                    reason = str(c_res.get("reason", "") or "")
+                                    dropped_n = int(c_res.get("dropped", 0) or 0)
+                                    sold_n = int(c_res.get("sold", 0) or 0)
+                                    equip_log = " (+ quần áo, vũ khí rác)" if clean_equip else ""
+                                    self.app.after(0, lambda s=self.slot_idx, c=cleaned, d=dropped_n, sl=sold_n, r=reason, eq=equip_log: self.app.append_moss_log(
+                                        f"[Slot {s:02d} - {self.char_name}] 🗑️ Đã dọn {c} món rác Moss{eq} (vứt {d}, bán {sl}, kết quả: {r})."
+                                    ))
+                                    if cleaned == 0 and reason in ("drop_blocked", "merchant_closed", "server_rejected", "send_failed", "no_candidates"):
+                                        if reason != "no_candidates":
+                                            self._moss_log_disposal_failure(c_res)
+                                        self._moss_try_sell_fallback(eng, force_wait_cooldown=True)
+                                    time.sleep(0.25)
 
-                            # Nếu hòm đồ đã đầy các vật phẩm quý giá -> Dừng an toàn
-                            if free_slots < min_slots_needed and junk_count == 0:
-                                self.app.after(0, lambda s=self.slot_idx, f=free_slots, req=min_slots_needed, c=cat: self.app.append_moss_log(
-                                    f"[Slot {s:02d} - {self.char_name}] ⚠️ Hòm đồ chỉ còn {f} ô lẻ, không đủ khoảng trống {req} ô cho danh mục {self.app.get_moss_cat_name(c)}. Tự động dừng quay an toàn!"
+                                # Quét lại 1 lần duy nhất sau khi dọn/bán và kiểm tra CHỐT CHẶN sạch 100% rác
+                                inv = eng.get_inventory_summary(
+                                    category=eff_cat_clean,
+                                    max_junk_level=eff_max_lvl,
+                                    clean_equipment_trash=clean_equip,
+                                    allow_excellent=sell_exc,
+                                )
+                                if inv and not inv.get("error"):
+                                    inv_reusable_before = inv
+                                    eff_free = self._effective_moss_free_slots(inv)
+                                    actionable_slots = self._extract_actionable_moss_slots(inv)
+
+                                # CHỐT CHẶN NGHIÊM NGẶT: Đã đi bán nhưng vẫn còn đồ rác chưa bán sạch -> TUYỆT ĐỐI KHÔNG quay tiếp!
+                                if len(actionable_slots) > 0:
+                                    self.app.after(0, lambda s=self.slot_idx, rem=len(actionable_slots): self.app.append_moss_log(
+                                        f"[Slot {s:02d} - {self.char_name}] ⛔ Vẫn còn {rem} món đồ rác chưa bán sạch hết -> DỪNG quay an toàn (không quay lại NPC Moss khi chưa sạch rác)!"
+                                    ))
+                                    break
+
+                            # Nếu hòm đồ đã đầy các vật phẩm quý giá (không còn rác bán được) -> Dừng an toàn
+                            if eff_free < min_slots_needed and len(actionable_slots) == 0:
+                                self.app.after(0, lambda s=self.slot_idx, f=eff_free, req=min_slots_needed, c=cat: self.app.append_moss_log(
+                                    f"[Slot {s:02d} - {self.char_name}] ⚠️ Hòm chính chỉ còn {f} ô lẻ và không còn rác Moss bán được (cần tối thiểu {req} ô cho {self.app.get_moss_cat_name(c)}). Tự động dừng quay an toàn!"
                                 ))
                                 break
                     except Exception:
@@ -2882,80 +2908,96 @@ class SlotController:
                     ))
                     break
 
-                # Chụp lại trạng thái hòm đồ trước khi quay để kiểm tra item trúng thưởng
-                inv_before = None
-                if eng and eng.is_ready:
+                # Tái sử dụng inv_before từ bước Proactive Clean (chỉ quét mới nếu chưa có) để giảm tải IL2CPP
+                inv_before = inv_reusable_before
+                if inv_before is None and eng and eng.is_ready:
                     try:
-                        inv_before = eng.get_inventory_summary(category=self.moss_category, max_junk_level=6)
+                        inv_before = eng.get_inventory_summary(
+                            category=eff_cat_clean,
+                            max_junk_level=eff_max_lvl,
+                            clean_equipment_trash=clean_equip,
+                            allow_excellent=sell_exc,
+                        )
                     except Exception:
                         pass
 
                 ok = eng.roll_moss(self.moss_category) if eng else False
                 if ok:
-                    # Multi-channel Polling: Lắng nghe 3 tín hiệu độc lập từ Server trong tối đa 2.0s (bù độ trễ mạng VN - Brazil ~300ms)
-                    # Kênh 1: Zen bị trừ (zen_before - zen_now >= 500.000, đối với danh mục Zen)
-                    # Kênh 2: Món đồ mới xuất hiện trong hòm đồ (inv_after vs inv_before)
-                    # Kênh 3: RewardStorage nhận được item (hasReward == True)
+                    # Multi-channel Polling tối ưu: ưu tiên đọc Zen (<0.1ms) & RewardStorage trước,
+                    # chỉ gọi get_inventory_summary() 1 lần khi đã xác nhận hoặc định kỳ fallback để tăng tốc quay trong 5 phút!
                     roll_verified = False
                     new_item_desc = ""
 
+                    def _inspect_new_moss_item():
+                        nonlocal roll_verified, new_item_desc
+                        if not (eng and eng.is_ready and inv_before):
+                            return False
+                        try:
+                            inv_after = eng.get_inventory_summary(
+                                category=eff_cat_clean,
+                                max_junk_level=eff_max_lvl,
+                                clean_equipment_trash=clean_equip,
+                                allow_excellent=sell_exc,
+                            )
+                            if inv_after and not inv_after.get("error"):
+                                b_kept = {item.get("slot"): item for item in inv_before.get("keptSlots", [])}
+                                a_kept = {item.get("slot"): item for item in inv_after.get("keptSlots", [])}
+                                b_junk = {item.get("slot"): item for item in inv_before.get("junkSlots", [])}
+                                a_junk = {item.get("slot"): item for item in inv_after.get("junkSlots", [])}
+
+                                b_all_s = set(b_kept.keys()) | set(b_junk.keys())
+                                a_all_s = set(a_kept.keys()) | set(a_junk.keys())
+                                found_new = False
+                                for ns in (a_all_s - b_all_s):
+                                    found_new = True
+                                    if ns not in self.moss_initial_slots:
+                                        self.moss_rolled_slots.add(ns)
+
+                                for s_idx, itm in a_kept.items():
+                                    if s_idx not in b_kept:
+                                        roll_verified = True
+                                        it_name = itm.get("name", "Vật phẩm")
+                                        it_lvl = itm.get("level", 0)
+                                        is_sp = itm.get("isSpecial", False)
+                                        is_exc = itm.get("exc", 0) > 0
+                                        is_anc = itm.get("anc", 0) > 0
+                                        is_luck = itm.get("luck", 0) > 0
+                                        tag = "⭐ DIVINE / SET RỒNG!" if is_sp else ("💎 HOÀN HẢO!" if is_exc else ("👑 ĐỒ THẦN!" if is_anc else ("🍀 MAY MẮN!" if is_luck else f"+{it_lvl}")))
+                                        new_item_desc = f" -> 🎁 Trúng: {it_name} ({tag})"
+                                        return True
+
+                                if not new_item_desc:
+                                    for s_idx, itm in a_junk.items():
+                                        if s_idx not in b_junk:
+                                            roll_verified = True
+                                            it_name = itm.get("name", "Vật phẩm")
+                                            it_lvl = itm.get("level", 0)
+                                            new_item_desc = f" -> 🗑️ Nhận: {it_name} (+{it_lvl})"
+                                            return True
+                                return found_new
+                        except Exception:
+                            pass
+                        return False
+
                     poll_start = time.time()
+                    last_inv_poll_t = poll_start
                     while time.time() - poll_start < 1.5:
                         time.sleep(0.15)
                         if not self.moss_running:
                             break
 
-                        # Kênh 1: Kiểm tra Zen trừ (chỉ áp dụng cho danh mục Zen 0 -> 5)
+                        # Kênh 1: Kiểm tra Zen trừ (<0.1ms, cho danh mục Zen 0..5)
+                        zen_confirmed = False
                         if self.moss_category < 6 and zen_before > 0:
                             try:
                                 zen_now = eng.get_player_zen()
                                 if zen_now >= 0 and (zen_before - zen_now) >= 500_000:
                                     roll_verified = True
+                                    zen_confirmed = True
                             except Exception:
                                 pass
 
-                        # Kênh 2: Kiểm tra hòm đồ
-                        if eng and eng.is_ready and inv_before:
-                            try:
-                                inv_after = eng.get_inventory_summary(category=self.moss_category, max_junk_level=6)
-                                if inv_after and not inv_after.get("error"):
-                                    b_kept = {item.get("slot"): item for item in inv_before.get("keptSlots", [])}
-                                    a_kept = {item.get("slot"): item for item in inv_after.get("keptSlots", [])}
-                                    b_junk = {item.get("slot"): item for item in inv_before.get("junkSlots", [])}
-                                    a_junk = {item.get("slot"): item for item in inv_after.get("junkSlots", [])}
-
-                                    # Ghi nhận toàn bộ ô vật phẩm mới xuất hiện từ lượt quay này vào moss_rolled_slots
-                                    b_all_s = set(b_kept.keys()) | set(b_junk.keys())
-                                    a_all_s = set(a_kept.keys()) | set(a_junk.keys())
-                                    for ns in (a_all_s - b_all_s):
-                                        if ns not in self.moss_initial_slots:
-                                            self.moss_rolled_slots.add(ns)
-
-                                    for s_idx, itm in a_kept.items():
-                                        if s_idx not in b_kept:
-                                            roll_verified = True
-                                            it_name = itm.get("name", "Vật phẩm")
-                                            it_lvl = itm.get("level", 0)
-                                            is_sp = itm.get("isSpecial", False)
-                                            is_exc = itm.get("exc", 0) > 0
-                                            is_anc = itm.get("anc", 0) > 0
-                                            is_luck = itm.get("luck", 0) > 0
-                                            tag = "⭐ DIVINE / RỒNG!" if is_sp else ("💎 HOÀN HẢO!" if is_exc else ("👑 ĐỒ THẦN!" if is_anc else ("🍀 MAY MẮN!" if is_luck else f"+{it_lvl}")))
-                                            new_item_desc = f" -> 🎁 Trúng: {it_name} ({tag})"
-                                            break
-
-                                    if not new_item_desc:
-                                        for s_idx, itm in a_junk.items():
-                                            if s_idx not in b_junk:
-                                                roll_verified = True
-                                                it_name = itm.get("name", "Vật phẩm")
-                                                it_lvl = itm.get("level", 0)
-                                                new_item_desc = f" -> 🗑️ Nhận: {it_name} (+{it_lvl})"
-                                                break
-                            except Exception:
-                                pass
-
-                        # Kênh 3: Kiểm tra RewardStorage qua get_moss_roll_status
+                        # Kênh 3 (nhẹ): Kiểm tra RewardStorage
                         if not roll_verified:
                             try:
                                 st = eng.get_moss_roll_status()
@@ -2964,8 +3006,19 @@ class SlotController:
                             except Exception:
                                 pass
 
+                        # Kênh 2: Quét hòm đồ ĐÚNG LÚC (khi Zen/Reward vừa xác nhận hoặc định kỳ mỗi 0.3s)
+                        now_p = time.time()
                         if roll_verified:
+                            if not _inspect_new_moss_item() and zen_confirmed and self.moss_running:
+                                # Gói trừ Zen đôi khi về trước gói vật phẩm ~80-120ms -> đọc lại 1 lần để ghi nhận tên & moss_rolled_slots
+                                time.sleep(0.12)
+                                if self.moss_running:
+                                    _inspect_new_moss_item()
                             break
+                        elif (self.moss_category >= 6 and (now_p - last_inv_poll_t) >= 0.25) or ((now_p - poll_start) >= 0.45 and (now_p - last_inv_poll_t) >= 0.30):
+                            last_inv_poll_t = now_p
+                            if _inspect_new_moss_item():
+                                break
 
                     if roll_verified:
                         consecutive_fails = 0
@@ -2986,52 +3039,75 @@ class SlotController:
                         except Exception:
                             pass
 
-                        # Thử dọn rác an toàn nếu được bật (auto: vứt -> bán -> xác minh)
+                        # Thử dọn/bán rác an toàn nếu được bật (tránh vứt C1:23 vô ích ở Elbeland safe-zone và loại bỏ moss_initial_slots)
+                        last_fail_inv = None
                         if self.moss_auto_clean and eng and eng.is_ready:
                             try:
-                                clean_equip = bool(getattr(self, "moss_clean_equipment_trash", True))
-                                c_res = eng.clean_inventory_junk(
-                                    "auto",
-                                    protected_slots=list(getattr(self, "moss_initial_slots", None) or []),
-                                    category=self.moss_category,
-                                    include_extended=True,
-                                    max_junk_level=int(getattr(self, "moss_max_junk_level", 6) or 6),
-                                    ignore_type_heuristics=bool(getattr(self, "moss_ignore_junk_type", False)),
+                                inv_chk = eng.get_inventory_summary(
+                                    category=eff_cat_clean,
+                                    max_junk_level=eff_max_lvl,
                                     clean_equipment_trash=clean_equip,
+                                    allow_excellent=sell_exc,
                                 )
-                                cleaned_items = int(c_res.get("cleaned", 0) or 0)
-                                if cleaned_items > 0:
-                                    equip_log = " (kèm quần áo/vũ khí rác)" if clean_equip else ""
-                                    self.app.after(0, lambda s=self.slot_idx, c=cleaned_items, eq=equip_log: self.app.append_moss_log(
-                                        f"[Slot {s:02d} - {self.char_name}] 🗑️ Đã dọn {c} món rác Moss{eq} khi bị đầy (an toàn). Thử quay tiếp..."
-                                    ))
-                                    time.sleep(0.3)
-                                    consecutive_fails = 0
-                                    continue
-                                reason = str(c_res.get("reason", "") or "")
-                                if reason in ("drop_blocked", "merchant_closed", "server_rejected", "send_failed", "no_candidates"):
-                                    if reason != "no_candidates":
-                                        self._moss_log_disposal_failure(c_res)
-                                    # Khi không vứt được (safe-zone) HOẶC hòm đầy đồ +7 / Exce (trừ Rồng) cần bán Silvia:
-                                    should_try_sell = (reason != "no_candidates")
-                                    if reason == "no_candidates":
-                                        try:
-                                            sell_exc_chk = bool(getattr(self, "moss_sell_excellent", True))
-                                            eff_cat_chk = -1 if clean_equip else self.moss_category
-                                            inv_chk = eng.get_inventory_summary(
-                                                category=eff_cat_chk,
-                                                max_junk_level=7,
+                                last_fail_inv = inv_chk if (inv_chk and not inv_chk.get("error")) else None
+                                actionable_fail = self._extract_actionable_moss_slots(last_fail_inv)
+                                if len(actionable_fail) > 0:
+                                    sold_all_ok = False
+                                    if self._is_moss_safe_zone(eng):
+                                        sold_all_ok = self._moss_try_sell_fallback(eng, force_wait_cooldown=True)
+                                    else:
+                                        c_res = eng.clean_inventory_junk(
+                                            "auto",
+                                            protected_slots=list(getattr(self, "moss_initial_slots", None) or []),
+                                            category=eff_cat_clean,
+                                            include_extended=True,
+                                            max_junk_level=eff_max_lvl,
+                                            ignore_type_heuristics=bool(getattr(self, "moss_ignore_junk_type", False)),
+                                            clean_equipment_trash=clean_equip,
+                                            allow_excellent=sell_exc,
+                                        )
+                                        cleaned_items = int(c_res.get("cleaned", 0) or 0)
+                                        if cleaned_items > 0:
+                                            equip_log = " (kèm quần áo/vũ khí rác)" if clean_equip else ""
+                                            self.app.after(0, lambda s=self.slot_idx, c=cleaned_items, eq=equip_log: self.app.append_moss_log(
+                                                f"[Slot {s:02d} - {self.char_name}] 🗑️ Đã dọn {c} món rác Moss{eq} khi bị đầy (an toàn)."
+                                            ))
+                                            time.sleep(0.3)
+                                            inv_post = eng.get_inventory_summary(
+                                                category=eff_cat_clean,
+                                                max_junk_level=eff_max_lvl,
                                                 clean_equipment_trash=clean_equip,
-                                                allow_excellent=sell_exc_chk,
+                                                allow_excellent=sell_exc,
                                             )
-                                            if inv_chk and not inv_chk.get("error"):
-                                                if int(inv_chk.get("mossPlusCount", 0) or 0) > 0 or int(inv_chk.get("junkCount", 0) or 0) > 0:
-                                                    should_try_sell = True
-                                        except Exception:
-                                            pass
-                                    if should_try_sell and self._moss_try_sell_fallback(eng):
+                                            rem_post = self._extract_actionable_moss_slots(inv_post)
+                                            if len(rem_post) == 0:
+                                                sold_all_ok = True
+                                            else:
+                                                sold_all_ok = self._moss_try_sell_fallback(eng, force_wait_cooldown=True)
+                                        else:
+                                            reason = str(c_res.get("reason", "") or "")
+                                            if reason in ("drop_blocked", "merchant_closed", "server_rejected", "send_failed", "no_candidates"):
+                                                if reason != "no_candidates":
+                                                    self._moss_log_disposal_failure(c_res)
+                                                sold_all_ok = self._moss_try_sell_fallback(eng, force_wait_cooldown=True)
+
+                                    if sold_all_ok:
                                         consecutive_fails = 0
                                         continue
+
+                                    # Kiểm tra lại: nếu vẫn còn đồ rác chưa bán sạch -> DỪNG, tuyệt đối không quay lại NPC Moss!
+                                    inv_rem_fail = eng.get_inventory_summary(
+                                        category=eff_cat_clean,
+                                        max_junk_level=eff_max_lvl,
+                                        clean_equipment_trash=clean_equip,
+                                        allow_excellent=sell_exc,
+                                    )
+                                    rem_fail_slots = self._extract_actionable_moss_slots(inv_rem_fail)
+                                    if len(rem_fail_slots) > 0:
+                                        self.app.after(0, lambda s=self.slot_idx, rem=len(rem_fail_slots): self.app.append_moss_log(
+                                            f"[Slot {s:02d} - {self.char_name}] ⛔ Vẫn còn {rem} món đồ rác chưa bán sạch hết -> DỪNG quay an toàn (không quay lại NPC Moss khi chưa sạch rác)!"
+                                        ))
+                                        break
                             except Exception:
                                 pass
 
@@ -3050,11 +3126,19 @@ class SlotController:
                             break
 
                         if consecutive_fails >= 4:
-                            self.app.after(0, lambda s=self.slot_idx, c=cat, z=actual_zen: self.app.append_moss_log(
-                                f"[Slot {s:02d} - {self.char_name}] ⚠️ Server không trả vật phẩm sau {consecutive_fails} lần thử. "
-                                f"Hòm đồ không có đủ khối trống 4x4 (16 ô liền kề) theo cơ chế client CheckFreeBlock(4,4) "
-                                f"(Zen còn: {z:,} Zen). Tự động dừng quay an toàn!"
-                            ))
+                            if self.moss_category >= 6:
+                                jc = (last_fail_inv or {}).get("jewelCounts") or {}
+                                j_note = f" | Ngọc trong hòm: Soul={jc.get('Soul', 0)}, Bless={jc.get('Bless', 0)}, Chaos={jc.get('Chaos', 0)}" if jc else ""
+                                self.app.after(0, lambda s=self.slot_idx, c=cat, jn=j_note: self.app.append_moss_log(
+                                    f"[Slot {s:02d} - {self.char_name}] ⚠️ Server không trả vật phẩm sau {consecutive_fails} lần thử cho danh mục Ngọc ({self.app.get_moss_cat_name(c)}). "
+                                    f"Hòm chính không đủ khối trống 4x4 hoặc không đủ Ngọc yêu cầu{jn}. Tự động dừng quay an toàn!"
+                                ))
+                            else:
+                                self.app.after(0, lambda s=self.slot_idx, c=cat, z=actual_zen: self.app.append_moss_log(
+                                    f"[Slot {s:02d} - {self.char_name}] ⚠️ Server không trả vật phẩm sau {consecutive_fails} lần thử. "
+                                    f"Hòm đồ không có đủ khối trống 4x4 (16 ô liền kề) theo cơ chế client CheckFreeBlock(4,4) "
+                                    f"(Zen còn: {z:,} Zen). Tự động dừng quay an toàn!"
+                                ))
                             break
                         else:
                             # Nếu phiên đối thoại Moss đã đóng hoặc bị lệch phiên Server (vd vừa đi bán đồ về) -> ép mở lại phiên NPC Moss thật
@@ -3136,21 +3220,26 @@ class SlotController:
         return True
 
     def stop_moss(self, resume_train: bool = True):
-        """Dừng Auto Quay Moss cho riêng slot này và đóng cửa sổ giải phóng tài nguyên."""
+        """Dừng Auto Quay Moss cho riêng slot này và đóng cửa sổ giải phóng tài nguyên (không chồng lấn luồng khôi phục Auto Train)."""
+        self._moss_resume_train_on_exit = bool(resume_train)
         if self.moss_running:
             self.moss_running = False
-            eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if (MegDirectEngine and self.assigned_pid) else None)
-            if eng and eng.is_ready:
-                try:
-                    eng.reset_moss_ui(self.moss_category)
-                    eng.close_moss()
-                except Exception:
-                    pass
+            worker_alive = bool(self.moss_worker_thread and self.moss_worker_thread.is_alive())
+            if not worker_alive:
+                eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if (MegDirectEngine and self.assigned_pid) else None)
+                if eng and eng.is_ready:
+                    try:
+                        eng.reset_moss_ui(self.moss_category)
+                        eng.close_moss()
+                        eng.unlock_character_and_inventory()
+                    except Exception:
+                        pass
             self.app.update_moss_slot_ui_state(self.slot_idx, is_running=False)
             self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] ⏹️ Đã dừng Auto Quay Moss và đóng giao diện an toàn.")
 
-            # Khôi phục Auto Train nếu trước đó bị tạm dừng bởi sự kiện Moss (KHÔNG khôi phục khi đang detach/đóng app)
-            if getattr(self, "moss_paused_worker", False):
+            # Nếu luồng _worker còn sống (vd đang dở tay đóng shop Rhea), để finally của _worker tự khôi phục Auto Train sau khi thoát sạch.
+            # Chỉ tự khôi phục ngay khi không có luồng _worker đang chạy.
+            if not worker_alive and getattr(self, "moss_paused_worker", False):
                 self.moss_paused_worker = False
                 if resume_train and self.assigned_pid:
                     def _resume_train_stop():
@@ -3158,7 +3247,7 @@ class SlotController:
                             return
                         self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] 🔄 Tự động khôi phục Auto Train quay lại bãi train...")
                         self.start_auto()
-                    self.app.after(1000, _resume_train_stop)
+                    self.app.after(600, _resume_train_stop)
 
     def enter_devil_square(self) -> bool:
         """Gửi lệnh vào Devil Square ngay cho slot này qua MegDirectEngine.enter_devil."""
@@ -3222,27 +3311,81 @@ class SlotController:
             )
         self.app.after(0, lambda m=msg: self.app.append_moss_log(m))
 
-    def _moss_try_sell_fallback(self, eng) -> bool:
-        """Khi không thể vứt (safe-zone) hoặc hòm đầy đồ +5..+7 / Exce (trừ Rồng), tự đi bán cho Merchant (cooldown 20s để lặp lại được suốt phiên quay)."""
+    def _is_moss_safe_zone(self, eng) -> bool:
+        """Trả về True khi nhân vật đang ở Elbeland (map 51 - safe-zone cấm rơi C1:23) và chưa mở cửa sổ Merchant."""
+        try:
+            if eng and hasattr(eng, "is_merchant_open") and eng.is_merchant_open():
+                return False
+            pi = eng.get_player_info() if eng else None
+            if pi:
+                cmap = int(pi.get("mapId", -1) if pi.get("mapId") is not None else -1)
+                if cmap == 51:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _extract_actionable_moss_slots(self, inv: Optional[dict]) -> List[int]:
+        """Lọc danh sách các ô đồ rác thực sự bán/dọn được (đã loại bỏ các ô có sẵn trong moss_initial_slots)."""
+        if not isinstance(inv, dict) or inv.get("error"):
+            return []
+        init_set = getattr(self, "moss_initial_slots", None) or set()
+        seen = set()
+        out: List[int] = []
+        for it in (inv.get("junkSlots") or []) + (inv.get("mossPlusSlots") or []):
+            sl = it.get("slot")
+            if sl is None:
+                continue
+            sl_i = int(sl)
+            if sl_i not in init_set and sl_i not in seen:
+                seen.add(sl_i)
+                out.append(sl_i)
+        return out
+
+    def _effective_moss_free_slots(self, inv: Optional[dict]) -> int:
+        """Tính số ô trống hiệu dụng cho Moss: ưu tiên lấy min(mainFree, free) vì client yêu cầu khối trống trong Hòm Chính."""
+        if not isinstance(inv, dict):
+            return 64
+        total_free = int(inv.get("free", 64) if inv.get("free") is not None else 64)
+        if "mainFree" in inv and inv.get("mainFree") is not None:
+            return min(total_free, int(inv.get("mainFree")))
+        return total_free
+
+    def _moss_try_sell_fallback(self, eng, force_wait_cooldown: bool = False) -> bool:
+        """Khi không thể vứt (safe-zone) hoặc hòm đầy đồ +5..+7 / Exce (trừ Set Rồng), tự đi bán SẠCH 100% rác cho Merchant.
+        Cooldown linh hoạt: 4s nếu lần trước bán được sạch (có thể chờ nốt nếu force_wait_cooldown=True), 20s nếu lần trước thất bại."""
         now_ts = time.time()
         last_ts = float(getattr(self, "_moss_last_sell_fallback_ts", 0.0) or 0.0)
-        if last_ts > 0 and (now_ts - last_ts) < 20.0:
-            return False
+        had_progress = bool(getattr(self, "_moss_last_sell_had_progress", True))
+        cooldown_s = 4.0 if had_progress else 20.0
+        if last_ts > 0 and (now_ts - last_ts) < cooldown_s:
+            if force_wait_cooldown and had_progress:
+                wait_rem = cooldown_s - (now_ts - last_ts)
+                t_end = time.time() + max(0.0, min(wait_rem, 4.5))
+                while time.time() < t_end and getattr(self, "moss_running", True):
+                    time.sleep(0.15)
+                if not getattr(self, "moss_running", True):
+                    return False
+                now_ts = time.time()
+            else:
+                return False
         if not getattr(self, "moss_auto_clean", True):
             return False
         try:
             self._moss_last_sell_fallback_ts = now_ts
             self.app.after(0, lambda: self.app.append_moss_log(
-                f"[Slot {self.slot_idx:02d} - {self.char_name}] 💰 Chuyển sang bán đồ rác (+0..+7 / Exce trừ Rồng) tại NPC Rhea (30, 235)..."
+                f"[Slot {self.slot_idx:02d} - {self.char_name}] 💰 Chuyển sang bán đồ rác (+0..+7 / Exce trừ Set Rồng) tại NPC Rhea (30, 235)..."
             ))
             ok = bool(self.sell_moss_items_at_merchant(eng))
+            self._moss_last_sell_had_progress = ok
             self._moss_last_sell_fallback_ts = time.time()
             self.app.after(0, lambda o=ok: self.app.append_moss_log(
                 f"[Slot {self.slot_idx:02d} - {self.char_name}] "
-                + ("✅ Đã bán rác xong, tiếp tục quay Moss." if o else "❌ Bán rác không thành công, sẽ thử lại sau.")
+                + ("✅ Đã bán rác xong, tiếp tục quay Moss." if o else "⚠️ Không bán thêm được món rác nào tại Shop (tạm nghỉ 20s trước khi thử lại).")
             ))
             return ok
         except Exception as e:
+            self._moss_last_sell_had_progress = False
             self.app.after(0, lambda err=e: self.app.append_moss_log(
                 f"[Slot {self.slot_idx:02d}] ❌ Lỗi bán rác fallback: {err}"
             ))
@@ -3901,34 +4044,52 @@ class SlotController:
                     f"[Slot {s:02d} - {c}] 🤝 Đang mở đối thoại với NPC {lb} tại ({px}, {py})..."
                 ))
 
-            # Gọi tương tác NPC và poll kiểm tra is_merchant_open()
-            shop_opened = False
-            for open_attempt in range(3):
-                eng.interact_merchant_npc()
-                poll_start = time.time()
-                while time.time() - poll_start < 2.5:
-                    if eng.is_merchant_open():
-                        shop_opened = True
-                        break
-                    time.sleep(0.15)
-                if shop_opened:
-                    break
-                time.sleep(0.3)
+            def _open_merchant_shop_here(label_name: str) -> bool:
+                for _open_attempt in range(3):
+                    if not getattr(self, "moss_running", True) and not getattr(self, "_manual_selling", False):
+                        return False
+                    eng.interact_merchant_npc()
+                    poll_start = time.time()
+                    while time.time() - poll_start < 2.5:
+                        if eng.is_merchant_open():
+                            return True
+                        time.sleep(0.15)
+                    time.sleep(0.3)
+                return bool(eng.is_merchant_open())
 
-            if not shop_opened:
-                self.app.after(0, lambda s=self.slot_idx, c=self.char_name: self.app.append_moss_log(
-                    f"[Slot {s:02d} - {c}] ⚠️ Cửa sổ Shop {npc_name} chưa mở sau 3 lần thử. Hủy bán để bảo đảm an toàn, quay lại bệ Moss."
+            # Gọi tương tác NPC và poll kiểm tra is_merchant_open(); nếu Rhea không mở -> tự động sang Silvia (44, 229)
+            tried_silvia = (target_label == "Silvia")
+            shop_opened = _open_merchant_shop_here(npc_name)
+
+            if not shop_opened and not tried_silvia:
+                tried_silvia = True
+                self.app.after(0, lambda s=self.slot_idx, c=self.char_name, n=npc_name: self.app.append_moss_log(
+                    f"[Slot {s:02d} - {c}] ⚠️ Cửa sổ Shop {n} chưa mở sau 3 lần thử -> chuyển dự phòng sang NPC Silvia (44, 229) để bán sạch rác..."
                 ))
                 eng.close_merchant_npc()
                 eng.unlock_character_and_inventory()
-                self._move_back_to_moss(eng)
+                time.sleep(0.25)
+                walk_fb2 = _walk_to_merchant(44, 229, "Silvia")
+                if walk_fb2 is None:
+                    return False
+                npc_found = eng.find_merchant_npc()
+                target_label = "Silvia"
+                npc_name = npc_found.get("name", "Merchant Silvia") if (npc_found and npc_found.get("found")) else "Merchant Silvia"
+                shop_opened = _open_merchant_shop_here(npc_name)
+
+            if not shop_opened:
+                self.app.after(0, lambda s=self.slot_idx, c=self.char_name, n=npc_name: self.app.append_moss_log(
+                    f"[Slot {s:02d} - {c}] ⛔ Không mở được cửa sổ Shop ({n}) sau khi thử cả Rhea & Silvia. KHÔNG quay lại NPC Moss khi chưa bán sạch rác!"
+                ))
+                eng.close_merchant_npc()
+                eng.unlock_character_and_inventory()
                 return False
 
             # Đợi 0.4s để GameServer và Client đồng bộ hoàn toàn trạng thái phiên giao dịch Shop
             time.sleep(0.4)
 
-            # BƯỚC 3: Lọc & bán ĐẾN KHI SẠCH đồ rác Moss tại chỗ trước khi đóng Shop quay lại NPC Moss
-            # (+0..+7, gồm +5..+7, và đồ Exce nếu bật — LUÔN bảo vệ Đồ Rồng, Divine/Archangel, Ancient, Socket, Harmony/380, Ngọc/+8+)
+            # BƯỚC 3: Lọc & bán ĐẾN KHI SẠCH 100% đồ rác Moss tại chỗ trước khi đóng Shop quay lại NPC Moss
+            # (+0..+7, gồm +5..+7, và đồ Exce nếu bật — LUÔN bảo vệ Set giáp Rồng, Divine/Archangel, Ancient, Socket, Harmony/380, Ngọc/+8+)
             clean_equip = bool(getattr(self, "moss_clean_equipment_trash", True))
             sell_exc = bool(getattr(self, "moss_sell_excellent", True))
             effective_cat = -1 if clean_equip else self.moss_category
@@ -3936,15 +4097,9 @@ class SlotController:
             ignore_type = bool(getattr(self, "moss_ignore_junk_type", False))
 
             def _scan_moss_sell_slots():
+                """Quét CHÍNH XÁC các ô đồ rác thực sự bán được trong RAM (không tính nhầm đồ bảo vệ Divine/Set Rồng/+8)."""
                 seen_s = set()
                 out_slots = []
-                # 1. Luôn gom các ô vừa quay Moss (trừ các ô ban đầu trước phiên)
-                if not is_manual:
-                    for sl_r in sorted(self.moss_rolled_slots - self.moss_initial_slots):
-                        if sl_r not in seen_s:
-                            seen_s.add(sl_r)
-                            out_slots.append(int(sl_r))
-                # 2. Quét bổ sung toàn bộ junkSlots & mossPlusSlots thực tế trong hòm (không bỏ sót đồ rác Moss đã có sẵn)
                 try:
                     inv_sum = eng.get_inventory_summary(
                         category=effective_cat,
@@ -3961,6 +4116,14 @@ class SlotController:
                                 if sl_i not in seen_s and (is_manual or sl_i not in self.moss_initial_slots):
                                     seen_s.add(sl_i)
                                     out_slots.append(sl_i)
+                        # Dọn gọn moss_rolled_slots cho các ô đã trống khỏi hòm
+                        occupied_now = set()
+                        for it_all in (inv_sum.get("keptSlots", []) or []) + cand_items:
+                            sl_a = it_all.get("slot")
+                            if sl_a is not None:
+                                occupied_now.add(int(sl_a))
+                        if hasattr(self, "moss_rolled_slots") and isinstance(self.moss_rolled_slots, set):
+                            self.moss_rolled_slots.intersection_update(occupied_now)
                 except Exception:
                     pass
                 return out_slots
@@ -3985,9 +4148,13 @@ class SlotController:
             last_cand = 0
             last_remaining = 0
             zero_progress_rounds = 0
+            MAX_SELL_ROUNDS = 12
+            sell_deadline = time.time() + 90.0
 
-            # Bán tối đa 4 lượt ngay tại NPC Shop cho tới khi remaining == 0 (sạch đồ rác Moss mới quay về Moss!)
-            for sell_round in range(1, 5):
+            # Bán liên tục cho tới khi remaining == 0 (sạch 100% đồ rác Moss mới được phép quay về NPC Moss!)
+            for sell_round in range(1, MAX_SELL_ROUNDS + 1):
+                if time.time() > sell_deadline:
+                    break
                 if not getattr(self, "moss_running", True) and not is_manual:
                     break
 
@@ -3997,10 +4164,27 @@ class SlotController:
                     break
 
                 if not eng.is_merchant_open():
-                    self.app.after(0, lambda s=self.slot_idx, c=self.char_name, n=npc_name, r=sell_round: self.app.append_moss_log(
-                        f"[Slot {s:02d} - {c}] 🔄 Cửa sổ {n} vừa đóng giữa chừng -> mở lại ngay tại chỗ để bán nốt (lượt {r}/4)..."
+                    self.app.after(0, lambda s=self.slot_idx, c=self.char_name, n=npc_name, r=sell_round, mr=MAX_SELL_ROUNDS: self.app.append_moss_log(
+                        f"[Slot {s:02d} - {c}] 🔄 Cửa sổ {n} vừa đóng giữa chừng -> mở lại ngay tại chỗ để bán nốt (lượt {r}/{mr})..."
                     ))
                     if not _reopen_merchant_in_place():
+                        if not tried_silvia:
+                            tried_silvia = True
+                            self.app.after(0, lambda s=self.slot_idx, c=self.char_name, rem=len(allowed_slots): self.app.append_moss_log(
+                                f"[Slot {s:02d} - {c}] ⚠️ Không mở lại được Rhea khi vẫn còn {rem} món rác -> sang Silvia (44, 229) bán nốt..."
+                            ))
+                            eng.close_merchant_npc()
+                            eng.unlock_character_and_inventory()
+                            time.sleep(0.25)
+                            if _walk_to_merchant(44, 229, "Silvia") is None:
+                                return False
+                            npc_found = eng.find_merchant_npc()
+                            target_label = "Silvia"
+                            npc_name = npc_found.get("name", "Merchant Silvia") if (npc_found and npc_found.get("found")) else "Merchant Silvia"
+                            if _open_merchant_shop_here(npc_name):
+                                time.sleep(0.35)
+                                zero_progress_rounds = 0
+                                continue
                         last_err = "merchant_not_open"
                         last_remaining = len(allowed_slots)
                         break
@@ -4030,8 +4214,8 @@ class SlotController:
                 else:
                     zero_progress_rounds += 1
 
-                # Chờ 0.35s để RAM đồng bộ hoàn toàn rồi kiểm tra lại còn đồ rác Moss nào chưa bán không
-                time.sleep(0.35)
+                # Chờ 0.40s để RAM đồng bộ hoàn toàn rồi kiểm tra lại còn đồ rác Moss nào chưa bán không
+                time.sleep(0.40)
                 still_left = _scan_moss_sell_slots()
                 last_remaining = max(r_rem, len(still_left)) if last_err in ("merchant_not_open", "merchant_closed_midway") else len(still_left)
 
@@ -4044,14 +4228,39 @@ class SlotController:
                     time.sleep(0.4)
                     continue
 
-                if zero_progress_rounds >= 2:
-                    # 2 lượt liên tiếp không bán thêm được món nào (đồ khóa shop/không bán được) -> tránh lặp vô hạn
+                if zero_progress_rounds >= 2 and not tried_silvia:
+                    # 2 lượt không bán thêm được ở Rhea -> thử chuyển sang Silvia (44, 229) bán nốt
+                    tried_silvia = True
+                    self.app.after(0, lambda s=self.slot_idx, c=self.char_name, rem=last_remaining: self.app.append_moss_log(
+                        f"[Slot {s:02d} - {c}] ⚠️ Còn {rem} món rác chưa bán được tại Rhea -> chuyển sang NPC Silvia (44, 229) để bán nốt..."
+                    ))
+                    eng.close_merchant_npc()
+                    eng.unlock_character_and_inventory()
+                    time.sleep(0.3)
+                    if _walk_to_merchant(44, 229, "Silvia") is None:
+                        return False
+                    npc_found = eng.find_merchant_npc()
+                    target_label = "Silvia"
+                    npc_name = npc_found.get("name", "Merchant Silvia") if (npc_found and npc_found.get("found")) else "Merchant Silvia"
+                    if _open_merchant_shop_here(npc_name):
+                        time.sleep(0.35)
+                        zero_progress_rounds = 0
+                        continue
                     break
 
-                self.app.after(0, lambda s=self.slot_idx, c=self.char_name, rem=last_remaining, r=sell_round: self.app.append_moss_log(
-                    f"[Slot {s:02d} - {c}] ⏳ Còn {rem} món đồ rác Moss chưa bán hết -> tiếp tục bán tại {npc_name} (lượt {r+1}/4)..."
+                if zero_progress_rounds >= 3:
+                    # 3 lượt liên tiếp không bán thêm được món nào (đồ khóa shop/server từ chối) -> dừng bán & KHÔNG quay lại Moss
+                    break
+
+                self.app.after(0, lambda s=self.slot_idx, c=self.char_name, rem=last_remaining, r=sell_round, mr=MAX_SELL_ROUNDS, n=npc_name: self.app.append_moss_log(
+                    f"[Slot {s:02d} - {c}] ⏳ Còn {rem} món đồ rác Moss chưa bán hết -> tiếp tục bán tại {n} (lượt {r+1}/{mr})..."
                 ))
-                time.sleep(0.55)
+                time.sleep(0.50)
+
+            # Kiểm tra xác minh cuối cùng sau khi đồng bộ RAM: CHỈ được phép quay lại NPC Moss khi sạch 100% rác bán được!
+            time.sleep(0.45)
+            final_left = _scan_moss_sell_slots()
+            last_remaining = len(final_left)
 
             if total_sold > 0:
                 summary_names = [
@@ -4061,7 +4270,7 @@ class SlotController:
                 sum_text = ", ".join(summary_names)
                 if len(all_sold_items) > 6:
                     sum_text += f" ... (+{len(all_sold_items)-6} món khác)"
-                rem_note = f" (còn {last_remaining} món không bán được shop)" if last_remaining > 0 else " — đã dọn sạch đồ rác Moss!"
+                rem_note = f" (⛔ vẫn còn {last_remaining} món rác chưa bán hết!)" if last_remaining > 0 else " — đã bán sạch 100% đồ rác Moss!"
                 self.app.after(0, lambda s=self.slot_idx, c=self.char_name, cnt=total_sold, st=sum_text, rn=rem_note: self.app.append_moss_log(
                     f"[Slot {s:02d} - {c}] 💰 Đã bán thành công {cnt} món đồ rác Moss ({st}){rn}"
                 ))
@@ -4072,13 +4281,12 @@ class SlotController:
                     ))
                 elif last_err == "server_not_confirm":
                     self.app.after(0, lambda s=self.slot_idx, c=self.char_name, cc=last_cand: self.app.append_moss_log(
-                        f"[Slot {s:02d} - {c}] ⚠️ Phát hiện {cc} món đồ rác nhưng Server chưa phản hồi giao dịch bán đồ. Sẽ thử lại ở lượt sau."
+                        f"[Slot {s:02d} - {c}] ⚠️ Phát hiện {cc} món đồ rác nhưng Server chưa phản hồi giao dịch bán đồ."
                     ))
-                else:
+                elif last_remaining == 0:
                     self.app.after(0, lambda s=self.slot_idx, c=self.char_name: self.app.append_moss_log(
-                        f"[Slot {s:02d} - {c}] ℹ️ Không phát hiện món đồ rác Moss nào cần bán (hoặc đã dọn sạch)."
+                        f"[Slot {s:02d} - {c}] ℹ️ Không phát hiện món đồ rác Moss nào cần bán (hòm đã sạch)."
                     ))
-            time.sleep(0.45)
 
             # Đóng phiên giao dịch Shop tại Rhea/Silvia (gửi C1:31 và dọn WindowHandler)
             # CHÚ Ý: Phải chờ unlock_character_and_inventory() xử lý xong TRƯỚC khi quay lại mở Moss,
@@ -4092,10 +4300,18 @@ class SlotController:
                 time.sleep(0.1)
             time.sleep(0.35)
 
-            # BƯỚC 4: Di chuyển quay lại bệ NPC Moss (22, 225) và mở lại phiên NPC Moss thật
+            # CHỐT CHẶN NGHIÊM NGẶT: Còn bất kỳ món đồ rác bán được nào -> TUYỆT ĐỐI KHÔNG quay lại NPC Moss để quay tiếp!
+            if last_remaining > 0:
+                rem_preview = ", ".join(str(x) for x in final_left[:8])
+                self.app.after(0, lambda s=self.slot_idx, c=self.char_name, rem=last_remaining, rp=rem_preview: self.app.append_moss_log(
+                    f"[Slot {s:02d} - {c}] ⛔ Vẫn còn {rem} món đồ rác chưa bán sạch (ô: {rp}). KHÔNG di chuyển về NPC Moss để tránh quay khi chưa sạch rác!"
+                ))
+                return False
+
+            # BƯỚC 4: Đã xác minh bán sạch 100% rác (last_remaining == 0) -> quay lại bệ NPC Moss (22, 225) và mở lại bảng
             moved_back_to_moss = True
             self._move_back_to_moss(eng)
-            return True
+            return bool(total_sold > 0)
         except Exception as e:
             self.app.after(0, lambda s=self.slot_idx, c=self.char_name, err=str(e): self.app.append_moss_log(
                 f"[Slot {s:02d} - {c}] ⚠️ Lỗi trong quá trình tự động đi bán đồ Moss: {err}"
@@ -4193,92 +4409,104 @@ class SlotController:
         return reached_moss
 
     def move_to_moss_elbeland(self) -> bool:
-        """Tự động chuyển map Elbeland và di chuyển tới tọa độ NPC Moss Merchant (22, 225)."""
+        """Tự động chuyển map Elbeland và di chuyển tới tọa độ NPC Moss Merchant (22, 225) (chống chồng lấn với start_moss)."""
+        if getattr(self, "_moss_moving_to_npc", False):
+            return True
+
         def _exec():
-            if not self.assigned_pid or not psutil.pid_exists(self.assigned_pid):
-                self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d}] ⚠️ Chưa kết nối Game!"))
-                return
-            eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if MegDirectEngine else None)
-            if not eng:
-                self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d}] ❌ Không tìm thấy Direct Engine!"))
-                return
-            if not eng.is_ready:
-                eng.attach()
+            self._moss_moving_to_npc = True
+            eng = None
+            try:
+                if not self.assigned_pid or not psutil.pid_exists(self.assigned_pid):
+                    self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d}] ⚠️ Chưa kết nối Game!"))
+                    return
+                eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if MegDirectEngine else None)
+                if not eng:
+                    self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d}] ❌ Không tìm thấy Direct Engine!"))
+                    return
+                if not eng.is_ready:
+                    eng.attach()
 
-            # 1. Tạm dừng Auto Train nếu đang chạy để tránh xung đột di chuyển / giữ bãi
-            if self.worker or self.auto_requested:
-                self.moss_paused_worker = True
-                self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] ⏸️ Tạm dừng Auto Train để tham gia sự kiện Moss..."))
-                self.stop_auto("Tạm dừng Auto Train tham gia sự kiện Moss Merchant", trigger_by="EVENT")
-                time.sleep(0.3)
+                # 1. Tạm dừng Auto Train nếu đang chạy để tránh xung đột di chuyển / giữ bãi
+                if self.worker or self.auto_requested:
+                    self.moss_paused_worker = True
+                    self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] ⏸️ Tạm dừng Auto Train để tham gia sự kiện Moss..."))
+                    self.stop_auto("Tạm dừng Auto Train tham gia sự kiện Moss Merchant", trigger_by="EVENT")
+                    time.sleep(0.3)
 
-            # 2. Tắt MuHelper trước khi chuyển map nếu đang chạy (MEGAMU cấm warp khi Helper đang đánh)
-            if eng.is_helper_active(force_refresh=True):
-                self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] ⚔️ Tạm tắt MuHelper để chuyển map về Elbeland..."))
-                eng.stop_helper()
-                time.sleep(0.3)
+                # 2. Tắt MuHelper trước khi chuyển map nếu đang chạy (MEGAMU cấm warp khi Helper đang đánh)
+                if eng.is_helper_active(force_refresh=True):
+                    self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] ⚔️ Tạm tắt MuHelper để chuyển map về Elbeland..."))
+                    eng.stop_helper()
+                    time.sleep(0.3)
 
-            # 3. Kiểm tra xem nhân vật đã ở Elbeland (map 51) chưa
-            pinfo = eng.get_player_info()
-            need_warp = True
-            if pinfo:
-                cmap = pinfo.get("mapId", -1)
-                cx = pinfo.get("tileX", pinfo.get("x", 0))
-                cy = pinfo.get("tileY", pinfo.get("y", 0))
-                # Map 51: Elbeland
-                if cmap == 51:
-                    dist = ((cx - 22) ** 2 + (cy - 225) ** 2) ** 0.5
-                    if dist <= 3:
+                # 3. Kiểm tra xem nhân vật đã ở Elbeland (map 51) chưa
+                pinfo = eng.get_player_info()
+                need_warp = True
+                if pinfo:
+                    cmap = pinfo.get("mapId", -1)
+                    cx = pinfo.get("tileX", pinfo.get("x", 0))
+                    cy = pinfo.get("tileY", pinfo.get("y", 0))
+                    # Map 51: Elbeland
+                    if cmap == 51:
+                        dist = ((cx - 22) ** 2 + (cy - 225) ** 2) ** 0.5
+                        if dist <= 3:
+                            self.app.after(0, lambda: self.app.append_moss_log(
+                                f"[Slot {self.slot_idx:02d} - {self.char_name}] 📍 Đã đứng sẵn tại NPC Moss (22, 225) ở Elbeland."
+                            ))
+                            return
+                        # Đã ở trong Elbeland nhưng chưa tới sát bệ Moss -> Chỉ cần bước đi, không cần warp
+                        need_warp = False
+
+                if need_warp:
+                    try:
+                        eng.close_moss()
+                        eng.unlock_character_and_inventory()
+                    except Exception:
+                        pass
+                    warped_mv = False
+                    for wt in range(3):
+                        self.app.after(0, lambda a=wt+1: self.app.append_moss_log(
+                            f"[Slot {self.slot_idx:02d} - {self.char_name}] 🚶 Đang chuyển map về Elbeland (lần {a}/3)..."
+                        ))
+                        eng.send_chat("/m Elbeland")
+                        t_mv = time.time()
+                        while time.time() - t_mv < 5.0:
+                            time.sleep(0.3)
+                            pi_mv = eng.get_player_info()
+                            if pi_mv and int(pi_mv.get("mapId", -1) if pi_mv.get("mapId") is not None else -1) == 51:
+                                warped_mv = True
+                                break
+                        if warped_mv:
+                            time.sleep(0.4)
+                            break
+                    if not warped_mv:
                         self.app.after(0, lambda: self.app.append_moss_log(
-                            f"[Slot {self.slot_idx:02d} - {self.char_name}] 📍 Đã đứng sẵn tại NPC Moss (22, 225) ở Elbeland."
+                            f"[Slot {self.slot_idx:02d} - {self.char_name}] ⚠️ Không thể chuyển về Elbeland sau 3 lần thử!"
                         ))
                         return
-                    # Đã ở trong Elbeland nhưng chưa tới sát bệ Moss -> Chỉ cần bước đi, không cần warp
-                    need_warp = False
 
-            if need_warp:
+                self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] 📍 Đang tự động bước tới tọa độ NPC Moss (22, 225)..."))
+                eng.start_auto_move(22, 225, helper=False)
+
+                # Chờ thông minh tối đa 8s xem nhân vật đã tới gần (22, 225) chưa
+                start_walk = time.time()
+                while time.time() - start_walk < 8.0:
+                    time.sleep(0.4)
+                    cur_info = eng.get_player_info()
+                    if cur_info:
+                        cx = cur_info.get("tileX", cur_info.get("x", 0))
+                        cy = cur_info.get("tileY", cur_info.get("y", 0))
+                        if ((cx - 22) ** 2 + (cy - 225) ** 2) ** 0.5 <= 3.5:
+                            break
                 try:
-                    eng.close_moss()
-                    eng.unlock_character_and_inventory()
+                    eng.stop_auto_move()
                 except Exception:
                     pass
-                warped_mv = False
-                for wt in range(3):
-                    self.app.after(0, lambda a=wt+1: self.app.append_moss_log(
-                        f"[Slot {self.slot_idx:02d} - {self.char_name}] 🚶 Đang chuyển map về Elbeland (lần {a}/3)..."
-                    ))
-                    eng.send_chat("/m Elbeland")
-                    t_mv = time.time()
-                    while time.time() - t_mv < 5.0:
-                        time.sleep(0.3)
-                        pi_mv = eng.get_player_info()
-                        if pi_mv and int(pi_mv.get("mapId", -1) if pi_mv.get("mapId") is not None else -1) == 51:
-                            warped_mv = True
-                            break
-                    if warped_mv:
-                        time.sleep(0.4)
-                        break
-                if not warped_mv:
-                    self.app.after(0, lambda: self.app.append_moss_log(
-                        f"[Slot {self.slot_idx:02d} - {self.char_name}] ⚠️ Không thể chuyển về Elbeland sau 3 lần thử!"
-                    ))
-                    return
 
-            self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] 📍 Đang tự động bước tới tọa độ NPC Moss (22, 225)..."))
-            eng.start_auto_move(22, 225, helper=False)
-
-            # Chờ thông minh tối đa 8s xem nhân vật đã tới gần (22, 225) chưa
-            start_walk = time.time()
-            while time.time() - start_walk < 8.0:
-                time.sleep(0.5)
-                cur_info = eng.get_player_info()
-                if cur_info:
-                    cx = cur_info.get("tileX", cur_info.get("x", 0))
-                    cy = cur_info.get("tileY", cur_info.get("y", 0))
-                    if ((cx - 22) ** 2 + (cy - 225) ** 2) ** 0.5 <= 4:
-                        break
-
-            self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] 📍 Đã đến tọa độ (22, 225). Sẵn sàng chờ NPC Moss xuất hiện để click mở bảng..."))
+                self.app.after(0, lambda: self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] 📍 Đã đến tọa độ (22, 225). Sẵn sàng chờ NPC Moss xuất hiện để click mở bảng..."))
+            finally:
+                self._moss_moving_to_npc = False
 
         threading.Thread(target=_exec, daemon=True).start()
         return True

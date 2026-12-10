@@ -11881,6 +11881,9 @@ rpc.exports = {
             } catch (eLen) {}
             var totalCount = maxSlot - 12;
             var freeSlots = 0;
+            var mainTotalSlots = Math.max(0, Math.min(maxSlot, 76) - 12);
+            var mainFreeSlots = 0;
+            var jewelCounts = { Bless: 0, Soul: 0, Chaos: 0 };
             var junkSlots = [];
             var mossPlusSlots = [];
             var keptSlots = [];
@@ -11893,6 +11896,7 @@ rpc.exports = {
                 var itemPtr = itemsArr.add(0x20 + s * 8).readPointer();
                 if (itemPtr.isNull()) {
                     freeSlots++;
+                    if (s < 76) mainFreeSlots++;
                     continue;
                 }
                 var itemIndex = readItemIndex(itemPtr);
@@ -11914,6 +11918,28 @@ rpc.exports = {
                 );
                 var isExt = (s >= 76);
                 var itName = getItemName(itemPtr);
+                var secNum = Math.floor(itemIndex / 512);
+                if (secNum === 12 || secNum === 14) {
+                    var nmLow = (itName || "").toLowerCase();
+                    var jKey = null;
+                    if (nmLow.indexOf("talisman") === -1 && nmLow.indexOf("card") === -1 && nmLow.indexOf("dark") === -1) {
+                        if (nmLow.indexOf("jewel of bless") !== -1 || itemIndex === 7183) jKey = "Bless";
+                        else if (nmLow.indexOf("jewel of soul") !== -1 || itemIndex === 7184) jKey = "Soul";
+                        else if (nmLow.indexOf("jewel of chaos") !== -1 || itemIndex === 7182) jKey = "Chaos";
+                    }
+                    if (jKey !== null) {
+                        var jCnt = 1;
+                        try {
+                            var smJ = readItemStackMeta(itemPtr);
+                            if (smJ && smJ.count >= 1 && smJ.count <= 255) jCnt = smJ.count;
+                            else {
+                                var dJ = itemPtr.add(0x1C).readS32();
+                                if (dJ >= 1 && dJ <= 100) jCnt = dJ;
+                            }
+                        } catch (eJC) {}
+                        jewelCounts[jKey] = (jewelCounts[jKey] || 0) + jCnt;
+                    }
+                }
                 if (isSellableMossPlus) {
                     mossPlusSlots.push({
                         slot: s,
@@ -11956,7 +11982,10 @@ rpc.exports = {
             return JSON.stringify({
                 total: totalCount,
                 free: freeSlots,
+                mainTotal: mainTotalSlots,
+                mainFree: mainFreeSlots,
                 used: totalCount - freeSlots,
+                jewelCounts: jewelCounts,
                 junkCount: junkSlots.length,
                 mossPlusCount: mossPlusSlots.length,
                 keptCount: keptSlots.length,
