@@ -309,6 +309,8 @@ class AutoTrainWorker:
         self.last_level: Optional[int] = None
         self.last_px: Optional[int] = None
         self.last_py: Optional[int] = None
+        self._ui_last_px: Optional[int] = None
+        self._ui_last_py: Optional[int] = None
         self.last_dist: Optional[float] = None
         self.last_progress_log_time = 0.0
         self.last_move_issue = 0.0
@@ -373,6 +375,8 @@ class AutoTrainWorker:
         # Tự động về thành (Noria / Lorencia / Devias) tìm Lính Canh Report khi bị PK
         self.pending_pk_report = False
         self.pending_pk_report_killer = ""
+        self._last_reported_pk_sig: Optional[Tuple[int, str]] = None
+        self._last_dead_state: bool = False
         self._pk_report_cfg_cache: Optional[Dict[str, Any]] = None
         self._pk_report_cfg_mtime: float = -1.0
 
@@ -529,6 +533,10 @@ class AutoTrainWorker:
                 self.clean_equipment_trash = bool(new_config["clean_equipment_trash"])
             if "junk_clean_interval" in new_config:
                 self.junk_clean_interval = max(30.0, float(new_config["junk_clean_interval"]))
+            if "respawn_delay" in new_config:
+                self.respawn_delay = max(0.0, float(new_config["respawn_delay"]))
+            if "evade_on_kill" in new_config:
+                self.evade_on_kill = bool(new_config["evade_on_kill"])
 
             new_stages = new_config.get("stages", [])
             if not new_stages:
@@ -1228,9 +1236,10 @@ class AutoTrainWorker:
                 py = int(info.get("tileY", 0))
 
                 # Stream tọa độ tức thì lên UI khi nhân vật di chuyển từng ô
-                if (px, py) != (self.last_px, self.last_py):
-                    self.last_px = px
-                    self.last_py = py
+                # Dùng biến riêng _ui_last_px/_ui_last_py để KHÔNG ghi đè self.last_px/last_py của bộ phát hiện vật cản!
+                if (px, py) != (self._ui_last_px, self._ui_last_py):
+                    self._ui_last_px = px
+                    self._ui_last_py = py
                     if self.coords_callback and (px > 0 or py > 0):
                         try:
                             self.coords_callback(px, py)
@@ -1254,9 +1263,9 @@ class AutoTrainWorker:
                     time.sleep(self.poll_interval)
                     continue
 
-                # Lưu ý: Trên MEGAMU, Map 65 là Ev. Square [M][G], Map 66 là Ice Temple [G], Map 67 là Vila!
-                # Chỉ Map 82..90 (và cờ inDoubleGoer từ DoubleGoer.IsEventMap) mới thực sự là Double Goer / Mirror.
-                if (82 <= current_map_id <= 90) or bool(info.get("inDoubleGoer", False)):
+                # Lưu ý: Trên MEGAMU, Map 65 là Ev. Square [M][G], Map 66 là Ice Temple [G], Map 67 là Vila, Map 87 là Devil Square!
+                # Chỉ Map 82..90 (trừ Map 87 Devil Square) và cờ inDoubleGoer từ DoubleGoer.IsEventMap mới là Double Goer / Mirror.
+                if (82 <= current_map_id <= 90 and current_map_id != 87) or bool(info.get("inDoubleGoer", False)):
                     time.sleep(self.poll_interval)
                     continue
 
@@ -1289,19 +1298,49 @@ class AutoTrainWorker:
                         if self.last_death_count is None:
                             self.last_death_count = cur_death_count
 
-                        # Phát hiện tử vong (bị PK hoặc quái đánh chết)
-                        death_event_detected = (cur_death_count > self.last_death_count) or (is_dead and cur_death_count >= self.last_death_count)
+                        # Khi KillerName đã được server xóa sạch (sau khi Report xong) -> reset chữ ký để lần PK sau vẫn báo được
+                        if not cur_killer:
+                            self._last_reported_pk_sig = None
+
+                        # Phát hiện:
+                        # 1) Cạnh lên tử vong (DeathCount tăng hoặc is_dead chuyển False -> True; không lặp vô hạn khi đang nằm chết)
+                        # 2) Hoặc KillerName mới vừa vào RAM (trị triệt để race condition KillerName tới trễ 100-500ms sau DeathCount,
+                        #    và cả trường hợp vừa bị PK ngay trước khi bật Auto!)
+                        death_edge = (cur_death_count > self.last_death_count) or (is_dead and not self._last_dead_state)
+                        cur_pk_sig = (cur_death_count, cur_killer.lower()) if cur_killer else None
+                        new_pk_killer_arrived = (
+                            pk_rep_enabled
+                            and bool(cur_killer)
+                            and (cur_pk_sig != self._last_reported_pk_sig)
+                        )
+
+                        # Nếu vừa phát hiện tử vong nhưng KillerName chưa kịp về RAM -> chờ 0.35s đọc lại 1 nhịp qua Frida RPC
+                        if death_edge and pk_rep_enabled and not cur_killer and self.core and getattr(self.core, "is_ready", False) and hasattr(self.core, "get_pk_report_status"):
+                            time.sleep(0.35)
+                            pk_retry = self.core.get_pk_report_status() or {}
+                            if pk_retry.get("ok"):
+                                rk2 = str(pk_retry.get("killerName") or "").strip()
+                                if rk2:
+                                    cur_killer = rk2
+                                    cur_pk_sig = (cur_death_count, cur_killer.lower())
+                                    new_pk_killer_arrived = (cur_pk_sig != self._last_reported_pk_sig)
+
+                        death_event_detected = death_edge or new_pk_killer_arrived
+                        self._last_dead_state = is_dead
 
                         if death_event_detected and not self.is_evading_pk and (now >= self.evade_until):
                             self.last_death_count = cur_death_count
                             should_report_pk = pk_rep_enabled and (
-                                bool(cur_killer) or not bool(pk_rep_cfg.get("only_when_killer_known", True))
+                                new_pk_killer_arrived
+                                or (death_edge and (bool(cur_killer) or not bool(pk_rep_cfg.get("only_when_killer_known", True))))
                             )
-                            if self.evade_on_kill or should_report_pk:
+                            if (self.evade_on_kill and death_edge) or should_report_pk:
                                 self.is_evading_pk = True
                                 self.evade_killer_name = cur_killer or "Quái vật / Tử vong"
                                 self.pending_pk_report = should_report_pk
                                 self.pending_pk_report_killer = cur_killer
+                                if should_report_pk and cur_pk_sig is not None:
+                                    self._last_reported_pk_sig = cur_pk_sig
 
                                 # Tắt MuHelper & ngừng di chuyển ngay lập tức
                                 if self.core:

@@ -403,6 +403,17 @@ class MossTabQt(QWidget):
             self.table.removeRow(info["row"])
         self._update_moss_badge()
 
+    def rebuild_rows(self, controllers: list):
+        """Dựng lại toàn bộ bảng Moss sau khi xóa slot bất kỳ và đánh lại chỉ số 1..N."""
+        self.controllers = controllers
+        self.table.setRowCount(0)
+        self._rows.clear()
+        self._row_cache.clear()
+        for ctrl in self.controllers:
+            self.add_slot_row(ctrl)
+        self.refresh_moss_rows()
+        self._update_moss_badge()
+
     def apply_schedule_config(self, moss_cfg: Optional[Dict[str, Any]] = None):
         if not moss_cfg:
             return

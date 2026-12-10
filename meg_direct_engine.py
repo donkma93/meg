@@ -2839,6 +2839,41 @@ function getItemName(itemPtr) {
     try {
         var te = itemPtr.add(0x58).readPointer();
         if (!te.isNull()) {
+            // Ưu tiên tên theo Level trong Dictionary<int, HJIPCAMPOHE> tại te+0x120 (VD: 14,23 lv1 = Ring of Honor, 14,24 lv1 = Dark Stone)
+            try {
+                var itemLv = itemPtr.add(0x10).readS32();
+                if (itemLv > 0 && itemLv <= 15) {
+                    var lvDict = te.add(0x120).readPointer();
+                    if (!lvDict.isNull()) {
+                        var lvEntries = lvDict.add(0x18).readPointer();
+                        var lvCount = lvDict.add(0x20).readS32();
+                        if (!lvEntries.isNull() && lvCount > 0 && lvCount <= 32) {
+                            for (var li = 0; li < lvCount; li++) {
+                                var le = lvEntries.add(0x20 + li * 24);
+                                if (le.readS32() < 0) continue;
+                                if (le.add(8).readS32() === itemLv) {
+                                    var lvObj = le.add(16).readPointer();
+                                    if (!lvObj.isNull()) {
+                                        var lvOffs = [0x28, 0x20, 0x18, 0x30, 0x38];
+                                        for (var lo = 0; lo < lvOffs.length; lo++) {
+                                            var lsPtr = lvObj.add(lvOffs[lo]).readPointer();
+                                            if (!lsPtr.isNull()) {
+                                                var lLen = lsPtr.add(0x10).readS32();
+                                                if (lLen > 0 && lLen < 200) {
+                                                    var lTxt = lsPtr.add(0x14).readUtf16String(lLen);
+                                                    if (lTxt && lTxt.length > 0) return lTxt;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (eLvName) {}
+
             var offsets = [0x38, 0x30, 0x28, 0x20, 0x40, 0x48, 0x50];
             for (var i = 0; i < offsets.length; i++) {
                 var sPtr = te.add(offsets[i]).readPointer();
@@ -3428,11 +3463,11 @@ function recordQuestNoticeText(rawText) {
         var kMax = parseInt(mFrac[2], 10);
         if (isNaN(kCur) || kCur <= 0 || kCur > 200 || isNaN(kMax) || kMax < 1 || kMax > 200) return false;
         var mid = null;
-        if (low.indexOf("dark elf") !== -1 || low.indexOf("darkelf") !== -1 || (low.indexOf("dark") !== -1 && low.indexOf("elf") !== -1)) {
+        if (low.indexOf("dark elf") !== -1 || low.indexOf("darkelf") !== -1 || low.indexOf("elfa negra") !== -1 || low.indexOf("hắc yêu") !== -1 || (low.indexOf("dark") !== -1 && low.indexOf("elf") !== -1)) {
             mid = "412";
         } else if (low.indexOf("balram") !== -1) {
             mid = "409";
-        } else if (low.indexOf("death spirit") !== -1 || low.indexOf("deathspirit") !== -1 || low.indexOf("spirit") !== -1) {
+        } else if (low.indexOf("death spirit") !== -1 || low.indexOf("deathspirit") !== -1 || low.indexOf("spirit") !== -1 || low.indexOf("espirito") !== -1 || low.indexOf("espírito") !== -1 || low.indexOf("linh hồn") !== -1 || low.indexOf("linh hon") !== -1) {
             mid = "410";
         } else if (low.indexOf("soram") !== -1) {
             mid = "411";
@@ -4663,8 +4698,11 @@ try {
                                     var qwOff = off('__UI_QUEST_NPC_WINDOW__');
                                     if (!qwOff.isNull()) {
                                         var qWin = gui.add(qwOff).readPointer();
-                                        if (!qWin.isNull() && nativeWindowHide !== null) {
-                                            try { nativeWindowHide(qWin, ptr(0)); } catch (eQWH) {}
+                                        if (qWin && !qWin.isNull() && nativeWindowHide !== null) {
+                                            var qMWin = qWin.add(0x20).readPointer();
+                                            if (qMWin && !qMWin.isNull()) {
+                                                try { nativeWindowHide(qMWin, ptr(0)); } catch (eQWH) {}
+                                            }
                                         }
                                     }
                                 }
@@ -4680,7 +4718,10 @@ try {
                                 if (gui && !gui.isNull()) {
                                     var pkWin = gui.add(0x2A8).readPointer();
                                     if (pkWin && !pkWin.isNull() && nativeWindowHide !== null) {
-                                        try { nativeWindowHide(pkWin, ptr(0)); } catch (ePKWH) {}
+                                        var pkMWin = pkWin.add(0x20).readPointer();
+                                        if (pkMWin && !pkMWin.isNull()) {
+                                            try { nativeWindowHide(pkMWin, ptr(0)); } catch (ePKWH) {}
+                                        }
                                     }
                                 }
                                 if (nativeCloseTalk !== null) {
@@ -5082,7 +5123,10 @@ try {
                             if (guiPK && !guiPK.isNull()) {
                                 var pkWinGU = guiPK.add(0x2A8).readPointer();
                                 if (pkWinGU && !pkWinGU.isNull() && nativeWindowHide !== null) {
-                                    try { nativeWindowHide(pkWinGU, ptr(0)); } catch (ePKWH2) {}
+                                    var pkMWinGU = pkWinGU.add(0x20).readPointer();
+                                    if (pkMWinGU && !pkMWinGU.isNull()) {
+                                        try { nativeWindowHide(pkMWinGU, ptr(0)); } catch (ePKWH2) {}
+                                    }
                                 }
                             }
                         }
@@ -7104,13 +7148,40 @@ try {
         mhelperShowDialogGenericHook = Interceptor.attach(baseAddr.add(offGateDlgGen), {
             onEnter: function(args) {
                 this.isGateTeleport = false;
+                this.isReportConfirm = false;
+                this.reportActionInvoked = false;
                 this.gateTitle = "";
                 this.gateMsg = "";
-                if (shuttingDown || !autoGateConfirmEnabled) return;
+                this.reportTitle = "";
+                this.reportMsg = "";
+                if (shuttingDown) return;
+                var wantGate = !!autoGateConfirmEnabled;
+                var wantReport = (_autoReportConfirmUntilMs > Date.now());
+                if (!wantGate && !wantReport) return;
                 try {
                     var title = readIl2CppStrSafe(args[1]);
                     var msg = readIl2CppStrSafe(args[2]);
-                    if (isGateTeleportDialog(title, msg)) {
+                    if (wantReport && _isPkReportDialogText("", title, msg)) {
+                        this.isReportConfirm = true;
+                        this.reportTitle = title;
+                        this.reportMsg = msg;
+                        // Overload không có id: args[0]=this, args[1]=title, args[2]=msg, args[3]=overlay, args[4]=action (rsp+0x28 trên x64)
+                        var actPtr = null;
+                        try { actPtr = this.context.rsp.add(0x28).readPointer(); } catch (eRS) {}
+                        if (!actPtr || actPtr.isNull()) {
+                            try { actPtr = args[4]; } catch (eRA) {}
+                        }
+                        if (actPtr && !actPtr.isNull() && _invokeUnityBoolActionTrue(actPtr)) {
+                            this.reportActionInvoked = true;
+                            _autoReportConfirmCount += 1;
+                            send({
+                                type: "auto_report_confirmed",
+                                source: "dialog_generic_hook",
+                                title: title,
+                                message: msg
+                            });
+                        }
+                    } else if (wantGate && isGateTeleportDialog(title, msg)) {
                         this.isGateTeleport = true;
                         this.gateTitle = title;
                         this.gateMsg = msg;
@@ -7118,7 +7189,23 @@ try {
                 } catch (eGDE) {}
             },
             onLeave: function(retval) {
-                if (!this.isGateTeleport || shuttingDown) return;
+                if (shuttingDown) return;
+                if (this.isReportConfirm && !this.reportActionInvoked && retval && !retval.isNull()) {
+                    try {
+                        if (nativeMDialogConfirmYes !== null) {
+                            nativeMDialogConfirmYes(retval, ptr(0));
+                            _autoReportConfirmCount += 1;
+                            send({
+                                type: "auto_report_confirmed",
+                                source: "dialog_generic_confirm_yes",
+                                title: this.reportTitle,
+                                message: this.reportMsg
+                            });
+                        }
+                    } catch (eRDL) {}
+                    return;
+                }
+                if (!this.isGateTeleport) return;
                 if (!retval || retval.isNull()) return;
                 var nowMs = Date.now();
                 if (nowMs - lastAutoGateConfirmMs < 200) return;
@@ -7989,6 +8076,7 @@ rpc.exports = {
             var QUEST_ITEM_IDS = { 7191: 1, 7192: 1, 7193: 1, 7194: 1, 7233: 1, 7234: 1, 7235: 1, 7236: 1 };
             var INV_Q_KEYS = ["scroll of emperor", "broken sword", "soul of wizard", "soul of prophet", "tear of elf", "abyssal eye", "ring of honor", "dark stone", "flame of death", "horn of hell", "feather of"];
             var questItems = [];
+            var invFreeSlots = -1;
             try {
                 var inv2 = p.add(off('__PLAYER_INVENTORY__')).readPointer();
                 if (!inv2.isNull()) {
@@ -7999,9 +8087,13 @@ rpc.exports = {
                             var aLen = itemsArr.add(0x18).readS32();
                             if (aLen > 12 && aLen < maxSlot) maxSlot = aLen;
                         } catch (eAL) {}
+                        var mainEnd = Math.min(76, maxSlot);
+                        var freeMain = 0;
                         for (var s = 12; s < maxSlot; s++) {
                             var itemPtr = itemsArr.add(0x20 + s * 8).readPointer();
-                            if (!itemPtr.isNull()) {
+                            if (itemPtr.isNull()) {
+                                if (s < mainEnd) freeMain++;
+                            } else {
                                 var idx = readItemIndex(itemPtr);
                                 var itName = "";
                                 try { itName = getItemName(itemPtr) || ""; } catch (eGN) {}
@@ -8019,6 +8111,7 @@ rpc.exports = {
                                 }
                             }
                         }
+                        invFreeSlots = freeMain;
                     }
                 }
             } catch (eQI) {}
@@ -8070,7 +8163,8 @@ rpc.exports = {
                 monster_kills: monsterKills,
                 notice_kills: questNoticeKills,
                 last_quest_notice: lastQuestNoticeText,
-                quest_items: questItems
+                quest_items: questItems,
+                inv_free_slots: invFreeSlots
             });
         } catch (eQS) {
             return JSON.stringify({ ok: false, error: eQS.toString() });
@@ -8169,6 +8263,117 @@ rpc.exports = {
             return JSON.stringify(best || { found: false });
         } catch (eFN) {
             return JSON.stringify({ found: false, error: eFN.toString() });
+        }
+    },
+
+    findLivingMonsterByFilter: function(skinId, nameSub, maxDist) {
+        try {
+            ensureThreadAttached();
+            var wantSkin = parseInt(skinId);
+            var wantName = String(nameSub || "").toLowerCase().trim();
+            var limDist = (maxDist !== undefined && maxDist !== null && parseFloat(maxDist) > 0) ? parseFloat(maxDist) : 60.0;
+            var localPlayer = getPlayerPtr();
+            var px = -1, py = -1;
+            if (!localPlayer.isNull()) {
+                try {
+                    var pCoord = localPlayer.add(off('__PLAYER_COORD__')).readPointer();
+                    if (!pCoord.isNull()) {
+                        px = pCoord.add(0x10).readS32();
+                        py = pCoord.add(0x14).readS32();
+                    }
+                } catch (ePC) {}
+            }
+            var typeInfo = baseAddr.add(off('__GAME_TYPE_INFO__')).readPointer();
+            if (typeInfo.isNull()) return JSON.stringify({ found: false, matchCount: 0 });
+            var staticFields = typeInfo.add(ptr('0xB8')).readPointer();
+            if (staticFields.isNull()) return JSON.stringify({ found: false, matchCount: 0 });
+            var gameInstance = staticFields.add(ptr('0x8')).readPointer();
+            if (gameInstance.isNull()) return JSON.stringify({ found: false, matchCount: 0 });
+            var viewport = gameInstance.add(off('__VIEWPORT__')).readPointer();
+            if (viewport.isNull()) return JSON.stringify({ found: false, matchCount: 0 });
+            var objDict = viewport.add(ptr('0x20')).readPointer();
+            if (objDict.isNull()) return JSON.stringify({ found: false, matchCount: 0 });
+            var entries = objDict.add(ptr('0x18')).readPointer();
+            var count = objDict.add(ptr('0x20')).readS32();
+            if (entries.isNull() || count <= 0 || count > 600) return JSON.stringify({ found: false, matchCount: 0 });
+
+            var best = null;
+            var bestDist = 999999;
+            var matchCount = 0;
+            for (var i = 0; i < count; i++) {
+                var entryAddr = entries.add(0x20 + i * 24);
+                if (entryAddr.readS32() < 0) continue;
+                var val = entryAddr.add(16).readPointer();
+                if (val.isNull()) continue;
+                var body = ptr(0);
+                try {
+                    var vk = val.readPointer();
+                    if (vk.isNull()) continue;
+                    var vkn = vk.add(0x10).readPointer().readUtf8String() || "";
+                    if (vkn.indexOf("ViewportBody") === -1) continue;
+                    body = val.add(0x18).readPointer();
+                } catch (eVB) { continue; }
+                if (body.isNull() || (!localPlayer.isNull() && body.equals(localPlayer))) continue;
+
+                // Bỏ qua quái đang chết / biến mất (Body.IsDestroying +0xC0, IsDestroyingStep +0xC8)
+                try {
+                    if (body.add(0xC0).readU8() !== 0) continue;
+                    if (body.add(0xC8).readS32() > 0) continue;
+                } catch (eDead) {}
+
+                var bSkin = -1, bClass = -1, bIdx = -1;
+                try { bIdx = body.add(0x20).readS32(); } catch (e1) {}
+                try { bClass = body.add(0x34).readS32(); } catch (e2) {}
+                try { bSkin = body.add(0x60).readS32(); } catch (e3) {}
+
+                var bName = "";
+                try {
+                    var np = body.add(off('__PLAYER_NAME__')).readPointer();
+                    if (!np.isNull()) {
+                        var nl = np.add(0x10).readS32();
+                        if (nl > 0 && nl < 64) bName = np.add(0x14).readUtf16String(nl);
+                    }
+                } catch (e4) {}
+
+                var matchSkin = (wantSkin >= 0 && (bSkin === wantSkin || bClass === wantSkin));
+                var matchName = (wantName.length > 0 && bName.toLowerCase().indexOf(wantName) !== -1);
+                if (!matchSkin && !matchName) continue;
+
+                var nx = 0, ny = 0;
+                try {
+                    var nc = body.add(off('__PLAYER_COORD__')).readPointer();
+                    if (!nc.isNull()) {
+                        nx = nc.add(0x10).readS32();
+                        ny = nc.add(0x14).readS32();
+                    }
+                } catch (e5) {}
+                if (nx <= 0 && ny <= 0) continue;
+                var dist = (px >= 0 && py >= 0) ? Math.sqrt((nx - px) * (nx - px) + (ny - py) * (ny - py)) : 0;
+                if (dist > limDist) continue;
+                matchCount++;
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    best = {
+                        found: true,
+                        ptr: body.toString(),
+                        index: bIdx,
+                        skin: bSkin,
+                        class_id: bClass,
+                        name: bName,
+                        x: nx,
+                        y: ny,
+                        dist: Math.round(dist * 10) / 10,
+                        matchCount: matchCount
+                    };
+                }
+            }
+            if (best) {
+                best.matchCount = matchCount;
+                return JSON.stringify(best);
+            }
+            return JSON.stringify({ found: false, matchCount: 0 });
+        } catch (eFM) {
+            return JSON.stringify({ found: false, matchCount: 0, error: eFM.toString() });
         }
     },
 
@@ -8685,20 +8890,19 @@ rpc.exports = {
                 var itemName = "";
                 try { itemName = getItemName(itemPtr) || ""; } catch (eIN) {}
 
-                // Khớp CHÍNH XÁC vật phẩm nhiệm vụ đang cần (đúng ID + đúng Level, hoặc đúng từ khóa tên riêng của vật phẩm đó)
+                // Khớp CHÍNH XÁC vật phẩm nhiệm vụ đang cần (luôn kiểm tra đúng Level nếu wantLevel >= 0 để không nhầm Scroll lv0 với Ring lv1)
+                var levelOk = (wantLevel < 0 || itemLv === wantLevel);
                 var isMatch = false;
-                if (targetKeywords.length > 0 && itemName) {
+                if (levelOk && targetIds[itemId]) {
+                    isMatch = true;
+                }
+                if (!isMatch && levelOk && targetKeywords.length > 0 && itemName) {
                     var low = itemName.toLowerCase();
                     for (var kw = 0; kw < targetKeywords.length; kw++) {
                         if (low.indexOf(targetKeywords[kw]) !== -1) {
                             isMatch = true;
                             break;
                         }
-                    }
-                }
-                if (!isMatch && targetIds[itemId]) {
-                    if (wantLevel < 0 || itemLv === wantLevel) {
-                        isMatch = true;
                     }
                 }
                 if (!isMatch) continue;
@@ -8721,7 +8925,8 @@ rpc.exports = {
                         y: iy,
                         dist: Math.round(dist * 10) / 10
                     });
-                    if (vIdx >= 0 && dist <= 4.5) {
+                    // CHỈ gửi lệnh nhặt trực tiếp khi thực sự trong tầm nhặt (<= 2.2 ô), tránh gọi MoveTo đánh nhau với MuHelper ở khoảng cách 2.5..4.5 ô!
+                    if (vIdx >= 0 && dist <= 2.2) {
                         pendingQuestPickups.push({ vIdx: vIdx, itemPtr: itemPtr });
                         queued++;
                         pickedIds.push(itemId);
@@ -15469,6 +15674,16 @@ class MegDirectEngine:
     def find_npc_by_filter(self, skin_id: int = -1, name_sub: str = "") -> Dict[str, Any]:
         """Tìm NPC trong Viewport theo Skin/Class ID (Sebina=235, Marlon=229, Devin=406, Werewolf=407, Gatekeeper=408) hoặc tên."""
         return self._call_json("findNpcByFilter", int(skin_id), str(name_sub or ""), default={"found": False})
+
+    def find_living_monster(self, skin_id: int = -1, name_sub: str = "", max_dist: float = 55.0) -> Dict[str, Any]:
+        """Quét quái vật còn sống (chưa IsDestroying) trong Viewport theo Skin/Class ID hoặc tên con."""
+        return self._call_json(
+            "findLivingMonsterByFilter",
+            int(skin_id),
+            str(name_sub or ""),
+            float(max_dist),
+            default={"found": False, "matchCount": 0},
+        )
 
     def talk_to_npc_by_ptr(self, npc_ptr: Any) -> Dict[str, Any]:
         """Gửi lệnh nói chuyện NPC an toàn trên Unity MainThread."""

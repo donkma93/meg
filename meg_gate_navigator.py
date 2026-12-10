@@ -452,11 +452,24 @@ class GateCatalog:
         norm = normalize_map_name(raw_str)
         # 1. Tìm trực tiếp trong bảng Move từ RAM (chính xác nhất vì chứa đúng MoveGate & Command của server!)
         mv = self.moves_by_norm_name.get(norm)
-        if mv is None:
+        if mv is None and norm:
+            # Tránh so khớp quá rộng gây nhầm map (VD: "atlans" -> "abyss of atlans 1", "devias" -> "devias 2"):
+            # Chỉ chọn ứng viên ngắn nhất bắt đầu bằng `norm` (hoặc khớp theo ranh giới từ) nếu không trùng số tầng khác.
+            norm_has_digit = any(ch.isdigit() for ch in norm)
+            best_cand = None
+            best_score = 10_000
             for k, cand in self.moves_by_norm_name.items():
-                if norm and (norm in k or k in norm):
-                    mv = cand
-                    break
+                if not k:
+                    continue
+                k_has_digit = any(ch.isdigit() for ch in k)
+                if not norm_has_digit and k_has_digit:
+                    continue
+                if k.startswith(norm + " ") or (norm_has_digit and k.startswith(norm)):
+                    sc = len(k) - len(norm)
+                    if sc < best_score:
+                        best_score = sc
+                        best_cand = cand
+            mv = best_cand
 
         if mv is not None:
             move_gate = self.get_gate(mv.gate_id)

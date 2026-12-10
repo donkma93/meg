@@ -134,6 +134,24 @@ class AppStateManager:
             self.header_stats["slots"] = len(self.slots)
             self.header_dirty = True
 
+    def remove_and_reindex_slot(self, slot_idx: int):
+        """Xóa 1 slot bất kỳ và đánh lại chỉ số liên tục 1..N cho các slot phía sau."""
+        with self.state_lock:
+            self.slots.pop(slot_idx, None)
+            self._slot_dirty.pop(slot_idx, None)
+            new_slots: Dict[int, Dict[str, Any]] = {}
+            new_dirty: Dict[int, bool] = {}
+            for new_i, old_i in enumerate(sorted(self.slots.keys()), start=1):
+                entry = self.slots[old_i]
+                entry["slot_idx"] = new_i
+                new_slots[new_i] = entry
+                new_dirty[new_i] = True
+            self.slots = new_slots
+            self._slot_dirty = new_dirty
+            self.header_stats["slots"] = len(self.slots)
+            self.header_dirty = True
+            self.global_dirty = True
+
     # --------------------------------------------------------------------------
     # QUẢN LÝ DỮ LIỆU TELEMETRY SLOT (STATE DIFFING)
     # --------------------------------------------------------------------------

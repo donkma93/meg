@@ -12,14 +12,12 @@ datas = [
     ('map_commands.json', '.'),
 ]
 
-# Configs (loại trừ file nhạy cảm cá nhân)
+# Configs (chỉ nhúng tài nguyên tĩnh dùng chung, tuyệt đối không nhúng file cá nhân/offset)
 config_dir = BASE_DIR / "config"
 if config_dir.exists():
-    for f in config_dir.glob("*.json"):
-        if f.name.lower() not in ("license.json", "megamu_accounts.json", "megamu_offsets.json", "telegram_config.json"):
-            datas.append((f"config/{f.name}", "config"))
-    if (config_dir / "maps.ini").exists():
-        datas.append(("config/maps.ini", "config"))
+    for name in ("maps.ini", "map_commands.json", "world_gates_cache.json", "license_settings.json"):
+        if (config_dir / name).exists():
+            datas.append((f"config/{name}", "config"))
 
 binaries = []
 if (BASE_DIR / "meg_license_bridge.dll").exists():
@@ -50,6 +48,7 @@ hiddenimports = [
     'meg_inventory_sorter',
     'meg_zen_depositor',
     '_embedded_bridge',
+    'ui.theme',
     'ui.state',
     'ui.engine_sync',
     'PySide6',

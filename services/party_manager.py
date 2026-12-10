@@ -521,17 +521,7 @@ class PartyManager:
 
                 m_name = self._resolve_char_name(m_ctrl, m_pid, f"Slot_{m_slot}")
 
-                # Bật /re auto và Auto Confirm Party cho member
-                if m_engine:
-                    if hasattr(m_engine, "set_auto_confirm_party"):
-                        m_engine.set_auto_confirm_party(True)
-                    if hasattr(m_engine, "set_party_auto_mode"):
-                        m_engine.set_party_auto_mode(password=password, enable=True)
-                elif hasattr(m_ctrl, "send_chat_command"):
-                    cmd = f"/re auto {password}" if password else "/re auto"
-                    m_ctrl.send_chat_command(cmd)
-
-                # Kiểm tra xem member đã ở trong party của Leader này chưa
+                # Kiểm tra xem member đã ở trong party của Leader này chưa TRƯỚC khi bật /re auto
                 m_party = ProcessMemoryReader.read_party_info(m_pid)
                 cur_lead_members = [
                     m.get("name", "").strip().lower()
@@ -546,10 +536,20 @@ class PartyManager:
                     already_in_count += 1
                     continue
                 elif m_party.get("in_party", False):
-                    # Member đang ở nhóm khác, rời nhóm cũ
+                    # Member đang ở nhóm khác -> tắt /re off (hoặc rời nhóm cũ) TRƯỚC, rồi mới bật lại /re auto {password}!
                     if m_engine and hasattr(m_engine, "send_chat"):
                         m_engine.send_chat("/re off")
                         time.sleep(0.4)
+
+                # Bật /re auto và Auto Confirm Party cho member SAU khi xử lý nhóm cũ
+                if m_engine:
+                    if hasattr(m_engine, "set_auto_confirm_party"):
+                        m_engine.set_auto_confirm_party(True)
+                    if hasattr(m_engine, "set_party_auto_mode"):
+                        m_engine.set_party_auto_mode(password=password, enable=True)
+                elif hasattr(m_ctrl, "send_chat_command"):
+                    cmd = f"/re auto {password}" if password else "/re auto"
+                    m_ctrl.send_chat_command(cmd)
 
                 # Kiểm tra vị trí / Map của Member
                 m_live = ProcessMemoryReader.read_live_state(m_pid)
@@ -709,10 +709,23 @@ class PartyManager:
         if not self.auto_reconnect:
             return
 
-        # Chạy kiểm tra và hồi phục trong background thread
+        # Khóa chống chồng nhiều luồng PartyManager_HealParty nếu 1 lượt heal kéo dài > sync_interval
+        if not self._sync_lock.acquire(blocking=False):
+            return
+        self._is_syncing = True
+
+        def _heal_runner():
+            try:
+                self._check_and_heal_party(controllers)
+            finally:
+                self._is_syncing = False
+                try:
+                    self._sync_lock.release()
+                except Exception:
+                    pass
+
         threading.Thread(
-            target=self._check_and_heal_party,
-            args=(controllers,),
+            target=_heal_runner,
             name="PartyManager_HealParty",
             daemon=True
         ).start()

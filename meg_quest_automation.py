@@ -135,12 +135,20 @@ BARRACKS_MONSTERS = [
     (MONSTER_SORAM, "Soram", BARRACKS_REQ_COUNT, "barracks_soram"),
 ]
 
-# Điểm tuần tra dự phòng trong từng khu vực Barracks nếu đứng >45s chưa thấy tăng số kill
+# Điểm tuần tra dự phòng trong từng khu vực Barracks nếu đứng >35s chưa thấy tăng số kill
 BARRACKS_ZONE_PATROL: Dict[str, List[Tuple[int, int]]] = {
     "barracks_balram": [(51, 137), (40, 108), (62, 138)],
     "barracks_death_spirit": [(78, 90), (76, 82), (95, 72)],
     "barracks_soram": [(133, 145), (140, 153), (118, 135)],
 }
+
+# Điểm tuần tra tìm Dark Elf trong Refuge of Balgass nếu boss chưa xuất hiện trong tầm quét
+REFUGE_PATROL_POINTS: List[Tuple[int, int]] = [
+    (96, 175),
+    (82, 155),
+    (110, 155),
+    (96, 132),
+]
 
 # NPC Skins (Class ID trong Viewport)
 NPC_SEBINA = 235
@@ -300,15 +308,17 @@ def has_quest_item(
             ilv = int(it.get("level", 0) or 0)
             iname = str(it.get("name") or "").lower()
 
-            if name_keywords and iname:
-                if any(kw in iname for kw in name_keywords):
+            if iid == int(item_id):
+                if item_level is None or ilv == int(item_level):
                     return True
+                # Cùng Item ID (VD: 7191 Scroll lv0 vs Ring lv1) nhưng khác Level -> KHÔNG cho khớp từ khóa tên gốc!
+                continue
 
             if extra_ids and iid in extra_ids:
                 return True
 
-            if iid == int(item_id):
-                if item_level is None or ilv == int(item_level):
+            if name_keywords and iname:
+                if any(kw in iname for kw in name_keywords):
                     return True
         except Exception:
             continue
@@ -876,9 +886,15 @@ class QuestSlotRunner:
             if self._stop_event.is_set():
                 return False
             npc = eng.find_npc_by_filter(skin_id=NPC_WEREWOLF_QUARREL, name_sub="Werewolf") or {}
+            if not npc.get("found"):
+                self.log(f"Chưa thấy NPC Werewolf Quarrel quanh ({ww.get('x', 62)}, {ww.get('y', 239)}), đang chạy lại gần (lần {attempt + 1}/4)...", "WARN")
+                self._move_to_coord(eng, int(ww.get("x", 62)), int(ww.get("y", 239)), arrive_dist=3.0, timeout_s=20.0, expected_map_id=MAP_CRYWOLF)
+                npc = eng.find_npc_by_filter(skin_id=NPC_WEREWOLF_QUARREL, name_sub="Werewolf") or {}
             if npc.get("found"):
+                if float(npc.get("dist", 0)) > 3.2:
+                    self._move_to_coord(eng, int(npc.get("x", 62)), int(npc.get("y", 239)), arrive_dist=2.5, timeout_s=15.0, expected_map_id=MAP_CRYWOLF)
                 eng.talk_to_npc_by_ptr(npc.get("ptr"))
-                self._sleep(0.5)
+                self._sleep(0.55)
             eng.enter_quest_dungeon("barracks")
             deadline = time.time() + 6.0
             while time.time() < deadline:
@@ -906,9 +922,15 @@ class QuestSlotRunner:
             if self._stop_event.is_set():
                 return False
             npc = eng.find_npc_by_filter(skin_id=NPC_GATEKEEPER, name_sub="Gatekeeper") or {}
+            if not npc.get("found"):
+                self.log(f"Chưa thấy NPC Gatekeeper quanh ({gk.get('x', 119)}, {gk.get('y', 168)}), đang chạy lại gần (lần {attempt + 1}/4)...", "WARN")
+                self._move_to_coord(eng, int(gk.get("x", 119)), int(gk.get("y", 168)), arrive_dist=3.0, timeout_s=20.0, expected_map_id=MAP_BARRACKS)
+                npc = eng.find_npc_by_filter(skin_id=NPC_GATEKEEPER, name_sub="Gatekeeper") or {}
             if npc.get("found"):
+                if float(npc.get("dist", 0)) > 3.2:
+                    self._move_to_coord(eng, int(npc.get("x", 119)), int(npc.get("y", 168)), arrive_dist=2.5, timeout_s=15.0, expected_map_id=MAP_BARRACKS)
                 eng.talk_to_npc_by_ptr(npc.get("ptr"))
-                self._sleep(0.5)
+                self._sleep(0.55)
             eng.enter_quest_dungeon("refuge")
             deadline = time.time() + 6.0
             while time.time() < deadline:
@@ -947,6 +969,7 @@ class QuestSlotRunner:
         start_ts = time.time()
         did_subwarp = False
         can_subwarp = _is_subzone_warp_cmd(map_cmd)
+        last_full_inv_warn_ts = 0.0
 
         while not self._stop_event.is_set():
             if time.time() - start_ts > timeout_s:
@@ -970,9 +993,115 @@ class QuestSlotRunner:
                 self._emit_status(f"Đã có {label}!", summary, color="#22c55e")
                 return True
 
+            inv_free = snap.get("inv_free_slots", -1)
+            if isinstance(inv_free, int) and inv_free == 0 and (time.time() - last_full_inv_warn_ts) >= 20.0:
+                last_full_inv_warn_ts = time.time()
+                self.log(f"⚠️ Hòm đồ chính đang đầy (0 ô trống) — hãy dọn bớt ô để nhặt [{label}]!", "WARN")
+
             cur_map = _read_map_id(snap)
             px, py = _read_xy(snap)
             dist_to_spot = math.hypot(sx - px, sy - py)
+
+            # Chủ động quét & nhặt ĐÚNG Quest Item rơi trên đất TRƯỚC KHI kéo về tâm bãi
+            # Quy trình chuẩn: dừng MuHelper -> chờ nhả di chuyển -> bước sát <= 1.6 ô -> retry nhặt -> xác minh thật sự vào hòm!
+            if auto_pickup and (map_id < 0 or cur_map == map_id):
+                try:
+                    kw_list = list(name_keywords) if name_keywords else []
+                    pick = eng.pickup_ground_quest_items(
+                        want_pick_ids, max_radius=22.0, item_level=item_level, keywords=kw_list
+                    ) or {}
+                    found_items = pick.get("foundItems") or []
+                    if found_items:
+                        nearest = min(found_items, key=lambda it: float(it.get("dist", 99.0)))
+                        ix, iy = int(nearest.get("x", 0)), int(nearest.get("y", 0))
+                        idist = float(nearest.get("dist", 0.0))
+                        disp_name = nearest.get("name") or label
+
+                        # Nếu pickup trực tiếp ở <= 2.2 ô đã gửi, chờ ngắn rồi kiểm tra hòm đồ trước
+                        if int(pick.get("pickedCount", 0)) > 0:
+                            if not self._sleep(0.45):
+                                return False
+                            chk_snap = eng.get_quest_state() or {}
+                            if has_quest_item(
+                                chk_snap.get("quest_items") or [],
+                                item_id,
+                                item_level=item_level,
+                                name_keywords=name_keywords,
+                                extra_ids=extra_ids,
+                            ):
+                                try:
+                                    eng.stop_helper()
+                                except Exception:
+                                    pass
+                                self.log(f"✓ Đã nhặt được [{disp_name}] vào hòm đồ!", "SUCCESS")
+                                self._emit_status(f"Đã có {label}!", summarize_quest_snapshot(chk_snap, cfg), color="#22c55e")
+                                return True
+
+                        # Chưa vào hòm -> tắt hẳn MuHelper, bước sát tận nơi (<= 1.6 ô) rồi retry nhặt 3 nhịp
+                        self.log(
+                            f"Phát hiện [{disp_name}] rơi tại ({ix}, {iy}) cách {idist:.1f} ô -> tắt Helper & chạy sát tới nhặt!",
+                            "INFO",
+                        )
+                        self._emit_status(f"Đang chạy nhặt {label} ({ix},{iy})", summary, color="#22c55e")
+                        try:
+                            eng.stop_helper()
+                        except Exception:
+                            pass
+                        if not self._sleep(0.35):
+                            return False
+
+                        if ix > 0 and iy > 0:
+                            self._move_to_coord(
+                                eng, ix, iy, arrive_dist=1.6, timeout_s=12.0, expected_map_id=map_id if map_id >= 0 else None,
+                                status_label=f"Chạy nhặt {label}", summary=summary,
+                            )
+
+                        got_item = False
+                        for p_try in range(3):
+                            if self._stop_event.is_set():
+                                return False
+                            eng.pickup_ground_quest_items(
+                                want_pick_ids, max_radius=3.5, item_level=item_level, keywords=kw_list
+                            )
+                            if not self._sleep(0.45):
+                                return False
+                            chk_snap = eng.get_quest_state() or {}
+                            if has_quest_item(
+                                chk_snap.get("quest_items") or [],
+                                item_id,
+                                item_level=item_level,
+                                name_keywords=name_keywords,
+                                extra_ids=extra_ids,
+                            ):
+                                got_item = True
+                                self.log(f"✓ Đã chạy tới nhặt thành công [{disp_name}] (nhịp {p_try + 1}/3)!", "SUCCESS")
+                                self._emit_status(f"Đã có {label}!", summarize_quest_snapshot(chk_snap, cfg), color="#22c55e")
+                                return True
+                            # Nếu vật phẩm dịch lệch nhẹ hoặc nhân vật chưa sát, bước lại gần thêm
+                            rem = eng.pickup_ground_quest_items(
+                                want_pick_ids, max_radius=8.0, item_level=item_level, keywords=kw_list
+                            ) or {}
+                            rem_items = rem.get("foundItems") or []
+                            if not rem_items:
+                                break
+                            r_near = min(rem_items, key=lambda it: float(it.get("dist", 99.0)))
+                            rx, ry = int(r_near.get("x", 0)), int(r_near.get("y", 0))
+                            if rx > 0 and ry > 0 and float(r_near.get("dist", 0.0)) > 1.6:
+                                self._move_to_coord(
+                                    eng, rx, ry, arrive_dist=1.4, timeout_s=5.0,
+                                    expected_map_id=map_id if map_id >= 0 else None,
+                                )
+
+                        if not got_item:
+                            chk_after = eng.get_quest_state() or {}
+                            free_after = chk_after.get("inv_free_slots", -1)
+                            if isinstance(free_after, int) and free_after == 0:
+                                self.log(f"⚠️ Không thể nhặt [{disp_name}] do HÒM ĐỒ ĐẦY (0 ô trống)!", "WARN")
+                            else:
+                                self.log(f"Chưa nhặt được [{disp_name}] ở lượt này (có thể còn khóa quyền nhặt/lag), sẽ thử lại.", "WARN")
+                        continue
+                except Exception:
+                    pass
 
             if map_id >= 0 and cur_map != map_id:
                 did_subwarp = False
@@ -1033,38 +1162,7 @@ class QuestSlotRunner:
                     eng.start_helper(sx, sy, force_restart=False)
                 self._emit_status(f"Đang farm {label} ({px},{py}) -> ({sx},{sy})", summary, color="#2dd4bf")
 
-            # Chủ động quét & nhặt ĐÚNG Quest Item rơi trên đất (lọc chặt theo ID + Level + tên riêng)
-            if auto_pickup:
-                try:
-                    kw_list = list(name_keywords) if name_keywords else []
-                    pick = eng.pickup_ground_quest_items(
-                        want_pick_ids, max_radius=14.0, item_level=item_level, keywords=kw_list
-                    ) or {}
-                    if int(pick.get("pickedCount", 0)) > 0:
-                        self.log(f"✓ Đã tự động nhặt vật phẩm NV [{label}] trên đất!", "SUCCESS")
-                    else:
-                        found_items = pick.get("foundItems") or []
-                        if found_items:
-                            nearest = min(found_items, key=lambda it: float(it.get("dist", 99.0)))
-                            ix, iy = int(nearest.get("x", 0)), int(nearest.get("y", 0))
-                            idist = float(nearest.get("dist", 0.0))
-                            if ix > 0 and iy > 0 and idist > 3.0:
-                                self.log(f"Phát hiện [{nearest.get('name') or label}] rơi tại ({ix}, {iy}) cách {idist:.1f} ô -> chạy lại nhặt!", "INFO")
-                                self._emit_status(f"Chạy nhặt {label} ({ix},{iy})", summary, color="#22c55e")
-                                try:
-                                    eng.stop_helper()
-                                except Exception:
-                                    pass
-                                self._move_to_coord(eng, ix, iy, arrive_dist=2.2, timeout_s=10.0, expected_map_id=map_id)
-                                pick2 = eng.pickup_ground_quest_items(
-                                    want_pick_ids, max_radius=5.0, item_level=item_level, keywords=kw_list
-                                ) or {}
-                                if int(pick2.get("pickedCount", 0)) > 0:
-                                    self.log(f"✓ Đã chạy tới nhặt xong [{nearest.get('name') or label}]!", "SUCCESS")
-                except Exception:
-                    pass
-
-            if not self._sleep(1.3):
+            if not self._sleep(1.0):
                 return False
         return False
 
@@ -1076,6 +1174,7 @@ class QuestSlotRunner:
         patrol_idx = 0
         last_mob_kills = -1
         last_kill_ts = time.time()
+        has_mob_radar = hasattr(eng, "find_living_monster")
 
         while not self._stop_event.is_set():
             if time.time() - start_ts > timeout_s:
@@ -1117,6 +1216,7 @@ class QuestSlotRunner:
                     patrol_pts.append(pt)
 
             zone_switched = (active_spot_key != spot_key)
+            patrol_forced = False
             if zone_switched:
                 active_spot_key = spot_key
                 patrol_idx = 0
@@ -1129,16 +1229,17 @@ class QuestSlotRunner:
             elif cur_cnt != last_mob_kills:
                 last_mob_kills = cur_cnt
                 last_kill_ts = time.time()
-            elif len(patrol_pts) > 1 and (time.time() - last_kill_ts) >= 45.0:
-                # Đứng quá 45s không tăng số kill của loại quái mục tiêu -> dịch chuyển sang điểm kế tiếp trong khu vực đó
+            elif len(patrol_pts) > 1 and (time.time() - last_kill_ts) >= 35.0:
+                # Đứng quá 35s không tăng số kill của loại quái mục tiêu -> dịch chuyển sang điểm kế tiếp trong khu vực đó
                 patrol_idx = (patrol_idx + 1) % len(patrol_pts)
                 last_kill_ts = time.time()
                 nx_pt, ny_pt = patrol_pts[patrol_idx]
                 self.log(
-                    f"Khu {z_idx}/3 [{mob_name}] chưa tăng kill sau 45s -> dịch chuyển tìm bãi ({nx_pt}, {ny_pt})",
+                    f"Khu {z_idx}/3 [{mob_name}] chưa tăng kill sau 35s -> dịch chuyển tìm bãi ({nx_pt}, {ny_pt})",
                     "INFO",
                 )
                 zone_switched = True
+                patrol_forced = True
 
             sx, sy = patrol_pts[patrol_idx % len(patrol_pts)]
 
@@ -1151,28 +1252,63 @@ class QuestSlotRunner:
                     status_label=f"Chạy sang Khu {z_idx}/3 ({mob_name})", summary=summary,
                 ):
                     eng.start_helper(sx, sy, force_restart=True)
-                    last_kill_ts = time.time()
             else:
                 px, py = _read_xy(snap)
-                need_move = zone_switched or (math.hypot(sx - px, sy - py) > 8.0)
-                if need_move:
-                    try:
-                        eng.stop_helper()
-                    except Exception:
-                        pass
-                    self._emit_status(f"Chạy sang Khu {z_idx}/3: {mob_name} ({sx},{sy})", summary, color="#38bdf8")
-                    if self._move_to_coord(
-                        eng, sx, sy, arrive_dist=4.5, timeout_s=90.0, expected_map_id=MAP_BARRACKS,
-                        status_label=f"Chạy sang Khu {z_idx}/3 ({mob_name})", summary=summary,
-                    ):
-                        eng.start_helper(sx, sy, force_restart=True)
-                        last_kill_ts = time.time()
-                else:
-                    if not eng.is_helper_active():
-                        eng.start_helper(sx, sy, force_restart=False)
-                    self._emit_status(f"Barracks Khu {z_idx}/3: {mob_name} {cur_cnt}/{req_cnt}", summary, color="#2dd4bf")
+                # Radar quét trực tiếp quái mục tiêu còn sống trong Viewport (bỏ qua nếu vừa ép tuần tra do 35s không tăng kill)
+                live_mob = (
+                    eng.find_living_monster(skin_id=mob_id, name_sub=mob_name, max_dist=48.0)
+                    if (has_mob_radar and not patrol_forced)
+                    else {}
+                ) or {}
 
-            if not self._sleep(2.0):
+                if live_mob.get("found"):
+                    mx, my = int(live_mob.get("x", sx)), int(live_mob.get("y", sy))
+                    mdist = float(live_mob.get("dist", 0.0))
+                    if mdist > 6.5:
+                        # Quái mục tiêu ở ngoài tầm đánh -> chủ động áp sát rồi bật Helper ngay tại chỗ quái
+                        try:
+                            eng.stop_helper()
+                        except Exception:
+                            pass
+                        self._emit_status(
+                            f"Áp sát {mob_name} ({mx},{my}) [{cur_cnt}/{req_cnt}]",
+                            summary,
+                            color="#38bdf8",
+                        )
+                        if self._move_to_coord(
+                            eng, mx, my, arrive_dist=3.5, timeout_s=18.0, expected_map_id=MAP_BARRACKS,
+                            status_label=f"Đuổi {mob_name}", summary=summary,
+                        ):
+                            eng.start_helper(mx, my, force_restart=True)
+                    else:
+                        # Đang trong tầm đánh quái mục tiêu -> GIỮ NGUYÊN MuHelper, KHÔNG giật về (sx, sy)!
+                        if not eng.is_helper_active():
+                            eng.start_helper(mx, my, force_restart=False)
+                        self._emit_status(
+                            f"Đang hạ {mob_name} ({mx},{my}) · {cur_cnt}/{req_cnt}",
+                            summary,
+                            color="#2dd4bf",
+                        )
+                else:
+                    # Không thấy quái mục tiêu quanh mình -> chỉ kéo về điểm bãi khi chuyển khu hoặc lệch xa > 18 ô
+                    need_move = zone_switched or (math.hypot(sx - px, sy - py) > 18.0)
+                    if need_move:
+                        try:
+                            eng.stop_helper()
+                        except Exception:
+                            pass
+                        self._emit_status(f"Chạy sang Khu {z_idx}/3: {mob_name} ({sx},{sy})", summary, color="#38bdf8")
+                        if self._move_to_coord(
+                            eng, sx, sy, arrive_dist=4.5, timeout_s=90.0, expected_map_id=MAP_BARRACKS,
+                            status_label=f"Chạy sang Khu {z_idx}/3 ({mob_name})", summary=summary,
+                        ):
+                            eng.start_helper(sx, sy, force_restart=True)
+                    else:
+                        if not eng.is_helper_active():
+                            eng.start_helper(sx, sy, force_restart=False)
+                        self._emit_status(f"Barracks Khu {z_idx}/3: {mob_name} {cur_cnt}/{req_cnt} (tìm quái...)", summary, color="#2dd4bf")
+
+            if not self._sleep(1.5):
                 return False
         return False
 
@@ -1180,7 +1316,14 @@ class QuestSlotRunner:
         timeout_s = max(60.0, float(cfg.get("farm_timeout_min", 45) or 45) * 60.0)
         start_ts = time.time()
         spot = (cfg.get("spots") or {}).get("refuge_dark_elf") or DEFAULT_QUEST_CONFIG["spots"]["refuge_dark_elf"]
-        sx, sy = int(spot.get("x", 96)), int(spot.get("y", 175))
+        base_sx, base_sy = int(spot.get("x", 96)), int(spot.get("y", 175))
+        patrol_pts: List[Tuple[int, int]] = [(base_sx, base_sy)]
+        for pt in REFUGE_PATROL_POINTS:
+            if math.hypot(pt[0] - base_sx, pt[1] - base_sy) >= 8.0:
+                patrol_pts.append(pt)
+        patrol_idx = 0
+        last_seen_ts = time.time()
+        has_mob_radar = hasattr(eng, "find_living_monster")
 
         while not self._stop_event.is_set():
             if time.time() - start_ts > timeout_s:
@@ -1198,6 +1341,8 @@ class QuestSlotRunner:
                 self._emit_status("Hạ xong Dark Elf · Về trả Devin", summary, color="#22c55e")
                 return True
 
+            sx, sy = patrol_pts[patrol_idx % len(patrol_pts)]
+
             if _read_map_id(snap) != MAP_REFUGE:
                 if not self._enter_refuge(eng, cfg):
                     self._sleep(2.0)
@@ -1207,24 +1352,61 @@ class QuestSlotRunner:
                     status_label="Chạy tới Dark Elf", summary=summary,
                 ):
                     eng.start_helper(sx, sy, force_restart=True)
+                    last_seen_ts = time.time()
             else:
                 px, py = _read_xy(snap)
-                if math.hypot(sx - px, sy - py) > 18.0:
-                    try:
-                        eng.stop_helper()
-                    except Exception:
-                        pass
-                    if self._move_to_coord(
-                        eng, sx, sy, arrive_dist=4.5, timeout_s=55.0, expected_map_id=MAP_REFUGE,
-                        status_label="Chạy tới Dark Elf", summary=summary,
-                    ):
-                        eng.start_helper(sx, sy, force_restart=True)
-                else:
-                    if not eng.is_helper_active():
-                        eng.start_helper(sx, sy, force_restart=False)
-                    self._emit_status("Đang đánh Dark Elf (Refuge)", summary, color="#2dd4bf")
+                live_elf = (
+                    eng.find_living_monster(skin_id=MONSTER_DARK_ELF, name_sub="Dark Elf", max_dist=60.0)
+                    if has_mob_radar
+                    else {}
+                ) or {}
 
-            if not self._sleep(2.0):
+                if live_elf.get("found"):
+                    last_seen_ts = time.time()
+                    mx, my = int(live_elf.get("x", sx)), int(live_elf.get("y", sy))
+                    mdist = float(live_elf.get("dist", 0.0))
+                    if mdist > 6.5:
+                        try:
+                            eng.stop_helper()
+                        except Exception:
+                            pass
+                        self.log(f"Phát hiện Dark Elf tại ({mx}, {my}) cách {mdist:.1f} ô -> áp sát tiêu diệt!", "INFO")
+                        self._emit_status(f"Áp sát Dark Elf ({mx},{my})", summary, color="#38bdf8")
+                        if self._move_to_coord(
+                            eng, mx, my, arrive_dist=3.5, timeout_s=20.0, expected_map_id=MAP_REFUGE,
+                            status_label="Đuổi Dark Elf", summary=summary,
+                        ):
+                            eng.start_helper(mx, my, force_restart=True)
+                    else:
+                        if not eng.is_helper_active():
+                            eng.start_helper(mx, my, force_restart=False)
+                        self._emit_status(f"Đang hạ Dark Elf ({mx},{my})", summary, color="#2dd4bf")
+                else:
+                    # Chưa thấy Dark Elf trong tầm quét -> tuần tra lần lượt các điểm trong Refuge mỗi 25s
+                    switched = False
+                    if len(patrol_pts) > 1 and (time.time() - last_seen_ts) >= 25.0:
+                        patrol_idx = (patrol_idx + 1) % len(patrol_pts)
+                        sx, sy = patrol_pts[patrol_idx]
+                        last_seen_ts = time.time()
+                        switched = True
+                        self.log(f"Chưa thấy Dark Elf sau 25s -> tuần tra tới ({sx}, {sy})", "INFO")
+
+                    if switched or math.hypot(sx - px, sy - py) > 18.0:
+                        try:
+                            eng.stop_helper()
+                        except Exception:
+                            pass
+                        if self._move_to_coord(
+                            eng, sx, sy, arrive_dist=4.5, timeout_s=55.0, expected_map_id=MAP_REFUGE,
+                            status_label="Tìm Dark Elf (Refuge)", summary=summary,
+                        ):
+                            eng.start_helper(sx, sy, force_restart=True)
+                    else:
+                        if not eng.is_helper_active():
+                            eng.start_helper(sx, sy, force_restart=False)
+                        self._emit_status(f"Đang tìm & đánh Dark Elf ({sx},{sy})", summary, color="#2dd4bf")
+
+            if not self._sleep(1.5):
                 return False
         return False
 

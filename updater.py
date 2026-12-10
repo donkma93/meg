@@ -21,10 +21,7 @@ GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 
 def _get_ssl_context():
     try:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        return ctx
+        return ssl.create_default_context()
     except Exception:
         return None
 
@@ -66,7 +63,7 @@ def _get_auth_headers() -> Dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
     return {}
 
-def check_for_updates(current_version: str = "v1.7.0") -> Dict[str, Any]:
+def check_for_updates(current_version: str = "v1.7.1") -> Dict[str, Any]:
     """
     Kiểm tra phiên bản mới nhất từ GitHub Releases hoặc Tags.
     Trả về dict chi tiết gồm: has_update, latest_version, release_notes, download_url...
@@ -338,19 +335,24 @@ def apply_exe_update_and_restart(new_file_path: Path, current_exe_path: Optional
     if current_exe_path is None:
         current_exe_path = get_current_executable_path()
 
+    # Tuyệt đối không ghi đè python.exe / pythonw.exe khi đang chạy từ mã nguồn dev
+    if current_exe_path.name.lower() in ("python.exe", "pythonw.exe"):
+        raise RuntimeError("Không thể tự ghi đè khi chạy từ python.exe (hãy chạy bản đóng gói .exe).")
+
     actual_exe_source = new_file_path
     if str(new_file_path).lower().endswith(".zip"):
-        try:
-            import zipfile
-            extract_dir = new_file_path.parent / "_unpacked_update"
-            extract_dir.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(str(new_file_path), "r") as zf:
-                zf.extractall(str(extract_dir))
-            for p in extract_dir.rglob("*.exe"):
-                actual_exe_source = p
-                break
-        except Exception as ez:
-            print(f"[Updater] Lỗi giải nén gói cập nhật zip: {ez}", flush=True)
+        import zipfile
+        extract_dir = new_file_path.parent / "_unpacked_update"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        extracted_exe = None
+        with zipfile.ZipFile(str(new_file_path), "r") as zf:
+            zf.extractall(str(extract_dir))
+        for p in extract_dir.rglob("*.exe"):
+            extracted_exe = p
+            break
+        if extracted_exe is None or not extracted_exe.is_file():
+            raise RuntimeError("Gói cập nhật .zip không chứa file .exe hợp lệ.")
+        actual_exe_source = extracted_exe
 
     child_pid = os.getpid()
     parent_pid = os.environ.get("NUITKA_ONEFILE_PARENT", "")

@@ -178,7 +178,7 @@ try:
         DashboardHeadlessMixin,
         MEGAMUWindowManager,
     )
-    APP_VERSION = "v1.7.0"
+    APP_VERSION = "v1.7.1"
 except BaseException as _imp_err:
     _report_fatal_startup_error(_imp_err)
     raise
@@ -617,7 +617,7 @@ class DashboardAppQt(QMainWindow):
         self._license_banner_btn = QPushButton("🔑 Kích hoạt / Đồng Bộ")
         self._license_banner_btn.setProperty("tone", "danger")
         self._license_banner_btn.setFixedHeight(24)
-        self._license_banner_btn.clicked.connect(self.open_license_dialog)
+        self._license_banner_btn.clicked.connect(self._on_lock_banner_action)
         bl_lock.addWidget(self._license_banner_lbl)
         bl_lock.addStretch(1)
         bl_lock.addWidget(self._license_banner_btn)
@@ -682,6 +682,7 @@ class DashboardAppQt(QMainWindow):
             on_open_slot_config=self.open_slot_profile_editor,
             on_add_slot=self.add_new_slot,
             on_remove_slot=self.remove_last_slot,
+            on_delete_slot=self.remove_slot,
             on_telegram_config=self.open_telegram_settings_dialog,
             on_party_config=self.open_party_config_dialog,
             on_pk_report_config=self.open_pk_report_config_dialog,
@@ -1164,22 +1165,29 @@ class DashboardAppQt(QMainWindow):
         pid, c_name, srv_str = parse_slot_game_choice(val)
 
         if pid is None:
-            ctrl.assigned_pid = None
-            ctrl.engine = None
-            ctrl.char_name = "---"
+            try:
+                ctrl.detach()
+            except Exception:
+                ctrl.assigned_pid = None
+                ctrl.engine = None
+                ctrl.char_name = "---"
             self.state_mgr.update_slot_telemetry(
                 slot_idx, assigned_pid=None, status="Chưa kết nối", char_name="---", level="---", coords="--,--"
             )
             self.state_mgr.global_dirty = True
             self.train_view.update_slots_data([self.state_mgr.get_slot(slot_idx)])
-            self.log_message(f"[Slot {slot_idx:02d}] Đã hủy gán PID.", "INFO")
+            self.train_view.refresh_process_dropdowns()
+            self.log_message(f"[Slot {slot_idx:02d}] Đã ngắt kết nối & hủy gán PID.", "INFO")
             return
 
         for other_c in self.controllers:
             if other_c.slot_idx != slot_idx and other_c.assigned_pid == pid:
-                other_c.assigned_pid = None
-                other_c.engine = None
-                other_c.char_name = "---"
+                try:
+                    other_c.detach()
+                except Exception:
+                    other_c.assigned_pid = None
+                    other_c.engine = None
+                    other_c.char_name = "---"
                 self.state_mgr.update_slot_telemetry(
                     other_c.slot_idx, assigned_pid=None, status="Chưa kết nối", char_name="---", level="---", coords="--,--"
                 )
@@ -1208,6 +1216,7 @@ class DashboardAppQt(QMainWindow):
         self.state_mgr.global_dirty = True
         self.update_header_stats()
         self.train_view.update_slots_data([self.state_mgr.get_slot(slot_idx)])
+        self.train_view.refresh_process_dropdowns()
         self.log_message(f"[Slot {slot_idx:02d}] Đã gán PID {pid} ({ctrl.char_name}).", "SUCCESS")
 
     def on_slot_profile_selected(self, slot_idx: int, val: str):
@@ -1220,6 +1229,19 @@ class DashboardAppQt(QMainWindow):
             ctrl.profile_index = p_idx
             self.slot_assignments[slot_idx] = p_idx
             ConfigPersistenceManager.save_slot_assignment(slot_idx, p_idx)
+            # Hot-reload profile mới trực tiếp vào worker đang chạy (nếu có)
+            if hasattr(ctrl, "set_profile"):
+                try:
+                    ctrl.set_profile(p_idx)
+                except Exception:
+                    pass
+            elif getattr(ctrl, "worker", None) and hasattr(ctrl.worker, "update_config"):
+                try:
+                    p_cfg = ConfigPersistenceManager.load_single_profile(p_idx)
+                    if isinstance(p_cfg, dict):
+                        ctrl.worker.update_config(p_cfg)
+                except Exception:
+                    pass
             self.state_mgr.update_slot_telemetry(slot_idx, profile=val)
             self.log_message(f"[Slot {slot_idx:02d}] Đã đổi cấu hình sang {val}.", "INFO")
         except Exception:
@@ -1227,7 +1249,22 @@ class DashboardAppQt(QMainWindow):
 
     def on_slot_delay_changed(self, slot_idx: int, delay_s: float):
         if 1 <= slot_idx <= len(self.controllers):
-            self.controllers[slot_idx - 1].respawn_delay = max(3.0, float(delay_s))
+            ctrl = self.controllers[slot_idx - 1]
+            d_val = max(3.0, float(delay_s))
+            ctrl.respawn_delay = d_val
+            if getattr(ctrl, "worker", None) and hasattr(ctrl.worker, "update_config"):
+                try:
+                    ctrl.worker.update_config({"respawn_delay": d_val})
+                except Exception:
+                    pass
+            try:
+                p_idx = int(getattr(ctrl, "profile_index", 1) or 1)
+                p_cfg = ConfigPersistenceManager.load_single_profile(p_idx)
+                if isinstance(p_cfg, dict):
+                    p_cfg["respawn_delay"] = int(round(d_val))
+                    ConfigPersistenceManager.save_single_profile(p_idx, p_cfg)
+            except Exception:
+                pass
 
     def on_toggle_slot_point(self, slot_idx: int):
         if not (1 <= slot_idx <= len(self.controllers)):
@@ -1261,8 +1298,25 @@ class DashboardAppQt(QMainWindow):
             pv.load_profile_into_editor(p_idx)
             self.switch_tab("profiles")
 
-    def _on_profile_saved(self, _profile_idx: int):
+    def _on_profile_saved(self, profile_idx: int):
         self.train_view.update_profile_options_all(get_default_profile_options())
+        # Hot-reload tất cả worker đang chạy dùng profile_idx vừa lưu
+        try:
+            p_cfg = ConfigPersistenceManager.load_single_profile(int(profile_idx))
+        except Exception:
+            p_cfg = None
+        if isinstance(p_cfg, dict):
+            reloaded = 0
+            for ctrl in list(self.controllers):
+                if int(getattr(ctrl, "profile_index", 1) or 1) == int(profile_idx):
+                    if getattr(ctrl, "worker", None) and hasattr(ctrl.worker, "update_config"):
+                        try:
+                            ctrl.worker.update_config(p_cfg)
+                            reloaded += 1
+                        except Exception:
+                            pass
+            if reloaded > 0:
+                self.log_message(f"🔄 Đã áp dụng nóng Config {profile_idx} cho {reloaded} slot đang chạy.", "INFO")
 
     def add_new_slot(self, silent: bool = False):
         """Thêm slot mới (hỗ trợ gọi an toàn từ mọi luồng, tôn trọng hạn mức License)."""
@@ -1319,44 +1373,116 @@ class DashboardAppQt(QMainWindow):
         if len(self.controllers) <= 1:
             QMessageBox.warning(self, "Cảnh Báo", "Cần giữ lại ít nhất 1 tài khoản trong danh sách.")
             return
-        last_idx = len(self.controllers)
-        ctrl = self.controllers.pop()
-        if ctrl.worker and ctrl.worker.running:
-            ctrl.stop_auto(reason=f"Xóa Slot #{last_idx:02d}", trigger_by="MANUAL")
-        for fn_name in ("stop_moss", "stop_mirror_auto", "stop_mirror_turbo_sniping"):
-            if hasattr(ctrl, fn_name):
-                try:
-                    getattr(ctrl, fn_name)()
-                except Exception:
-                    pass
-        if ctrl.engine:
+        self.remove_slot(len(self.controllers), confirm_if_busy=False)
+
+    def remove_slot(self, slot_idx: int, confirm_if_busy: bool = True):
+        """Xóa 1 slot bất kỳ theo chỉ số `slot_idx` (1..N), dừng sạch tác vụ & đánh lại chỉ số liên tục 1..N-1."""
+        if len(self.controllers) <= 1:
+            QMessageBox.warning(self, "Cảnh Báo", "Cần giữ lại ít nhất 1 tài khoản trong danh sách.")
+            return
+        if not (1 <= int(slot_idx) <= len(self.controllers)):
+            return
+        slot_idx = int(slot_idx)
+        ctrl = self.controllers[slot_idx - 1]
+
+        is_busy = bool(
+            (ctrl.worker and getattr(ctrl.worker, "running", False))
+            or getattr(ctrl, "moss_running", False)
+            or getattr(ctrl, "mirror_sniping", False)
+            or (self.quest_runners.get(slot_idx) and self.quest_runners[slot_idx].running)
+        )
+        if confirm_if_busy and is_busy:
+            ans = QMessageBox.question(
+                self,
+                f"Xóa Slot #{slot_idx:02d}",
+                f"Slot #{slot_idx:02d} ({ctrl.char_name}) đang chạy Auto.\nBạn có chắc muốn dừng và xóa slot này không?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+
+        removed_name = getattr(ctrl, "char_name", "---")
+        self.controllers.pop(slot_idx - 1)
+
+        if ctrl.worker and getattr(ctrl.worker, "running", False):
             try:
-                ctrl.engine.detach()
+                ctrl.stop_auto(reason=f"Xóa Slot #{slot_idx:02d}", trigger_by="MANUAL")
             except Exception:
                 pass
-
-        self.slot_assignments.pop(last_idx, None)
-        self.state_mgr.remove_slot(last_idx)
         try:
-            ConfigPersistenceManager.save_all_slot_assignments(self.slot_assignments)
+            if hasattr(ctrl, "stop_moss"):
+                ctrl.stop_moss(resume_train=False)
+            if hasattr(ctrl, "stop_mirror_auto"):
+                ctrl.stop_mirror_auto()
+            if hasattr(ctrl, "stop_mirror_turbo_sniping"):
+                ctrl.stop_mirror_turbo_sniping()
         except Exception:
             pass
+        try:
+            ctrl.detach()
+        except Exception:
+            if ctrl.engine:
+                try:
+                    ctrl.engine.detach()
+                except Exception:
+                    pass
 
-        self.train_view.remove_last_row()
-        if self.mirror_view:
-            self.mirror_view.remove_last_row()
-        if self.moss_view:
-            self.moss_view.remove_last_row()
-        q_runner = self.quest_runners.pop(last_idx, None)
+        q_runner = self.quest_runners.pop(slot_idx, None)
         if q_runner:
             try:
                 q_runner.stop()
             except Exception:
                 pass
+
+        # Đánh lại số thứ tự liên tục 1..N cho tất cả slot còn lại
+        old_to_new: Dict[int, int] = {}
+        new_assignments: Dict[int, int] = {}
+        for new_i, c in enumerate(self.controllers, start=1):
+            old_i = int(c.slot_idx)
+            old_to_new[old_i] = new_i
+            c.slot_idx = new_i
+            if getattr(c, "worker", None) is not None and hasattr(c.worker, "slot_idx"):
+                try:
+                    c.worker.slot_idx = new_i
+                except Exception:
+                    pass
+            new_assignments[new_i] = int(getattr(c, "profile_index", self.slot_assignments.get(old_i, 1)) or 1)
+
+        self.slot_assignments = new_assignments
+        new_q_runners: Dict[int, Any] = {}
+        for old_i, qr in list(self.quest_runners.items()):
+            new_i = old_to_new.get(old_i)
+            if new_i is not None:
+                qr.slot_idx = new_i
+                new_q_runners[new_i] = qr
+        self.quest_runners = new_q_runners
+
+        self.state_mgr.remove_and_reindex_slot(slot_idx)
+        try:
+            ConfigPersistenceManager.save_all_slot_assignments(self.slot_assignments)
+        except Exception:
+            pass
+
+        # Dựng lại các bảng hiển thị và đồng bộ ngay dữ liệu + dropdown (PID vừa giải phóng sẽ hiện lại cho slot khác)
+        self.train_view.rebuild_rows(self.controllers)
+        all_snaps = [self.state_mgr.get_slot(i) for i in range(1, len(self.controllers) + 1)]
+        self.train_view.update_slots_data([s for s in all_snaps if s])
+        self.train_view.refresh_process_dropdowns()
+
+        if self.mirror_view:
+            self.mirror_view.rebuild_rows(self.controllers)
+        if self.moss_view:
+            self.moss_view.rebuild_rows(self.controllers)
         if self.quest_view:
-            self.quest_view.remove_slot_row(last_idx)
+            self.quest_view.rebuild_rows(self.controllers)
+            self.quest_view.update_from_state_snapshots({s["slot_idx"]: s for s in all_snaps if s})
+
         self.update_header_stats()
-        self.log_message(f"➖ Đã xóa Slot #{last_idx:02d} (Còn {len(self.controllers)} slot).", "INFO")
+        self.log_message(
+            f"➖ Đã xóa Slot #{slot_idx:02d} ({removed_name}) — còn {len(self.controllers)} slot.",
+            "INFO",
+        )
 
     # ==========================================================================
     # SHARED UTILITIES: JEWELS, ARRANGE, CLOSE, DEVIL, POINT, PARTY, TELEGRAM
@@ -2179,6 +2305,11 @@ class DashboardAppQt(QMainWindow):
         """Tự động đồng bộ bản quyền + RAM Offsets từ Web Server khi khởi động và định kỳ mỗi 5 phút."""
         if not self.running or self._is_closing or not license_client:
             return
+        if hasattr(license_client, "is_develop_mode") and license_client.is_develop_mode():
+            self.after(0, self._update_header_stats_internal)
+            self.after(0, self.update_modules_visibility)
+            self.after(0, lambda: self.apply_license_lock_state(force=True))
+            return
         try:
             lic_data = license_client.load_license_data() if hasattr(license_client, "load_license_data") else {}
             if lic_data and lic_data.get("license_key") and hasattr(license_client, "verify_license"):
@@ -2371,8 +2502,9 @@ class DashboardAppQt(QMainWindow):
         if not hasattr(self, "license_lock_banner"):
             return
 
-        if license_client and not license_client.is_native_bridge_active():
-            license_client.is_native_bridge_active(force_reload=True)
+        if license_client and not (hasattr(license_client, "is_develop_mode") and license_client.is_develop_mode()):
+            if not license_client.is_native_bridge_active():
+                license_client.is_native_bridge_active(force_reload=True)
 
         is_mandatory_upd = bool(getattr(self, "is_update_mandatory", False))
         is_valid = (not is_mandatory_upd) and (license_client.is_license_valid() if license_client else False)
@@ -2604,6 +2736,12 @@ class DashboardAppQt(QMainWindow):
     # ==========================================================================
     # SHUTDOWN
     # ==========================================================================
+    def _on_lock_banner_action(self):
+        if getattr(self, "is_update_mandatory", False):
+            self.open_update_dialog()
+        else:
+            self.open_license_dialog()
+
     def on_closing(self):
         if self._is_closing:
             return
@@ -2621,14 +2759,22 @@ class DashboardAppQt(QMainWindow):
             self.engine_sync.stop()
         except Exception:
             pass
+        had_running_auto = False
         for ctrl in list(self.controllers):
             try:
                 if hasattr(ctrl, "stop_moss"):
-                    ctrl.stop_moss()
+                    ctrl.stop_moss(resume_train=False)
+                if hasattr(ctrl, "stop_mirror_auto"):
+                    ctrl.stop_mirror_auto()
+                if hasattr(ctrl, "stop_mirror_turbo_sniping"):
+                    ctrl.stop_mirror_turbo_sniping()
                 if ctrl.auto_requested or (ctrl.worker and ctrl.worker.running):
+                    had_running_auto = True
                     ctrl.stop_auto(reason="Người dùng đóng Dashboard Qt6", trigger_by="MANUAL")
             except Exception:
                 pass
+        if had_running_auto:
+            time.sleep(0.35)
         for ctrl in list(self.controllers):
             if ctrl.engine:
                 try:

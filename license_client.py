@@ -36,6 +36,28 @@ def is_packaged_app() -> bool:
         return True
     return bool(os.environ.get("NUITKA_ONEFILE_PARENT") or os.environ.get("NUITKA_ONEFILE_DIRECTORY"))
 
+
+def is_develop_mode() -> bool:
+    """Chạy trực tiếp từ mã nguồn Python (.py, chưa đóng gói thành bản cài .exe) -> Chế độ Develop không cần License.
+    Khi chạy bản đóng gói / bản cài (.exe) -> luôn trả về False (bắt buộc xác thực License đầy đủ)."""
+    return not is_packaged_app()
+
+
+def _get_develop_license_data() -> Dict[str, Any]:
+    return {
+        "license_key": "DEV-LOCAL-MODE",
+        "product_name": "MEGAMU Auto Train (Develop)",
+        "customer_name": "Developer",
+        "plan_type": "Develop",
+        "max_slots": 99,
+        "is_lifetime": True,
+        "expires_at": None,
+        "valid": True,
+        "status": "active",
+        "modules": ["train", "moss", "mirror"],
+        "develop_mode": True,
+    }
+
 def get_real_app_dir() -> Path:
     # 1. Nuitka onefile / standalone binary: __compiled__.containing_dir trỏ chính xác vào thư mục chứa file .exe gốc
     try:
@@ -299,6 +321,8 @@ _cached_license_mtime: float = 0.0
 
 def load_license_data() -> Dict[str, Any]:
     """Đọc dữ liệu bản quyền đã lưu từ file config/license.json (Thread-safe có fallback cache & mtime check)."""
+    if is_develop_mode():
+        return _get_develop_license_data()
     global _cached_license_data, _cached_license_mtime
     with _license_lock:
         if not LICENSE_FILE.exists():
@@ -333,9 +357,10 @@ def load_license_data() -> Dict[str, Any]:
 
 def save_license_data(data: Dict[str, Any]):
     """Lưu dữ liệu bản quyền vào config/license.json một cách an toàn (Atomic write)."""
-    global _cached_license_data, _cached_license_mtime
+    global _cached_license_data, _cached_license_mtime, _last_valid_check_time
     with _license_lock:
         _cached_license_data = data
+        _last_valid_check_time = 0.0
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         try:
             temp_file = CONFIG_DIR / "license.json.tmp"
@@ -377,7 +402,7 @@ def _http_activate(cleaned_key: str, srv: str) -> Tuple[bool, str, Dict[str, Any
         "license_key": cleaned_key,
         "hwid": hwid,
         "machine_name": os.environ.get("COMPUTERNAME", "PC"),
-        "client_version": "v1.7.0",
+        "client_version": "v1.7.1",
         "product_code": "megamu-navigator"
     }).encode("utf-8")
 
@@ -517,7 +542,7 @@ def _http_verify(key: str, srv: str, lic_data: Dict[str, Any]) -> Tuple[bool, st
     payload = json.dumps({
         "license_key": str(key).strip(),
         "hwid": hwid,
-        "client_version": "v1.7.0"
+        "client_version": "v1.7.1"
     }).encode("utf-8")
 
     req = urllib.request.Request(url, data=payload, headers=BROWSER_HEADERS)
@@ -639,6 +664,8 @@ def verify_license(server_url: Optional[str] = None) -> Tuple[bool, str, Dict[st
     Ưu tiên thực hiện bằng WinHTTP trong C++ Native Bridge.
     Có cơ chế bảo vệ: Không bao giờ hủy bản quyền khi gặp lỗi mạng/timeout tạm thời!
     """
+    if is_develop_mode():
+        return True, "Chế độ Develop (không yêu cầu License).", _get_develop_license_data()
     lic_data = load_license_data()
     key = lic_data.get("license_key")
     if not key:
@@ -662,14 +689,29 @@ def verify_license(server_url: Optional[str] = None) -> Tuple[bool, str, Dict[st
         except Exception:
             pass
 
-        # Cả hai đều không phản hồi (mất mạng / timeout) -> xóa RAM offset (chỉ dùng offset khi kết nối internet)
+        # Cả hai đều không phản hồi (mất mạng / timeout) -> xóa RAM offset & kiểm tra hạn dùng cục bộ
         clear_secure_game_offsets()
         exp = lic_data.get("expires_at")
+        if exp:
+            try:
+                from datetime import datetime
+                exp_dt = datetime.strptime(str(exp)[:19], "%Y-%m-%d %H:%M:%S")
+                if datetime.now() > exp_dt:
+                    return False, f"Key bản quyền đã hết hạn ({exp}).", lic_data
+            except Exception:
+                pass
         return True, f"Chế độ ngoại tuyến (hạn dùng: {exp}).", lic_data
     except Exception as e:
         clear_secure_game_offsets()
         exp = lic_data.get("expires_at")
         if exp:
+            try:
+                from datetime import datetime
+                exp_dt = datetime.strptime(str(exp)[:19], "%Y-%m-%d %H:%M:%S")
+                if datetime.now() > exp_dt:
+                    return False, f"Key bản quyền đã hết hạn ({exp}).", lic_data
+            except Exception:
+                pass
             return True, f"Chế độ ngoại tuyến ({exp})", lic_data
         return False, f"Lỗi xác thực C++ Bridge ({e})", lic_data
 
@@ -701,6 +743,8 @@ def is_license_valid() -> bool:
     Kiểm tra xem bản quyền hiện tại có hợp lệ hay không.
     Hỗ trợ Chế độ Ngoại tuyến (Offline Grace Period) và cache 2s chống giật lag.
     """
+    if is_develop_mode():
+        return True
     global _last_valid_check_time, _last_valid_result
     now_ts = time.time()
     if (now_ts - _last_valid_check_time) < 2.0:
@@ -767,6 +811,8 @@ def get_license_display_text() -> str:
     """
     Trả về chuỗi hiển thị gọn đẹp cho Header (e.g. 'VIP Pro (Hạn: 2027-09-30)' hoặc '--').
     """
+    if is_develop_mode():
+        return "🛠 Develop (Không cần License)"
     if not is_native_bridge_active():
         return "🔒 Thiếu file .DLL"
 
@@ -831,6 +877,8 @@ def get_licensed_modules() -> list[str]:
     Nếu key chưa có trường 'modules' trong license.json (key cũ) hoặc modules=None,
     mặc định cấp toàn quyền: ['train', 'moss', 'mirror'].
     """
+    if is_develop_mode():
+        return ["train", "moss", "mirror"]
     data = load_license_data()
     if not data or not data.get("license_key") or not is_license_valid():
         return []
@@ -847,6 +895,8 @@ def has_license_module(module_name: str) -> bool:
     Kiểm tra xem module cụ thể ('train', 'moss', 'mirror') có được cấp phép hay không.
     Nếu bản quyền tổng thể không hợp lệ thì trả về False.
     """
+    if is_develop_mode():
+        return True
     if not is_license_valid():
         return False
     mods = get_licensed_modules()

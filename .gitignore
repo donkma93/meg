@@ -29,8 +29,11 @@ debug_gui.txt
 config/autotrain_megamu_config.json
 config/autotrain_profiles.json
 config/class_stat_profiles.json
+config/devil_config.json
 config/devil_schedule_config.json
 config/event_slots_config.json
+config/hwid_profiles.json
+config/inventory_sort_config.json
 config/license.json
 config/license_settings.json
 config/megamu_accounts.json
@@ -40,16 +43,23 @@ config/party_config.json
 config/pk_report_config.json
 config/quest_config.json
 config/slot_assignments.json
+config/snowman_santa_config.json
 config/talisman_gatherer_config.json
 config/telegram_config.json
 config/ui_settings.json
 config/world_gates_cache.json
+config/zen_deposit_config.json
 
 Release_MEGAMU/
 Release_MEGAMU_Secure/
 native_bin/
 build_temp/
 build_dist/
+build_meg_qt/
+dist_meg_qt/
+build_santa/
+dist_santa/
+build_diag/
 MEGAMU Auto Train Dashboard.spec
 *.zip
 dump/
@@ -57,6 +67,10 @@ scratch/
 nuitka-crash-report.xml
 dist_installer/
 installer_staging/
+installer_staging_santa/
+HWID_Launcher_Project/build/
+HWID_Launcher_Project/dist/
+HWID_Launcher_Project/release/
 
 dump_new/
 

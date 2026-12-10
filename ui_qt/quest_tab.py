@@ -565,6 +565,17 @@ class QuestTabQt(QWidget):
                 meta["row"] -= 1
         self._update_badge()
 
+    def rebuild_rows(self, controllers: list):
+        """Dựng lại toàn bộ bảng Nhiệm Vụ sau khi xóa slot bất kỳ và đánh lại chỉ số 1..N."""
+        self.controllers = controllers
+        self.table.setRowCount(0)
+        self._rows.clear()
+        self._slot_states.clear()
+        self._row_cache.clear()
+        for ctrl in self.controllers:
+            self.add_slot_row(ctrl)
+        self._update_badge()
+
     def get_selected_slots(self) -> List[int]:
         return [s for s, m in sorted(self._rows.items()) if m["chk"].isChecked()]
 

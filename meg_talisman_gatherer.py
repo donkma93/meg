@@ -307,15 +307,6 @@ def _open_warehouse_in_town(
         except Exception:
             pass
 
-    if vault_num > 0:
-        _log(f"🏦 [Gom Bùa] Chuyển kho sang `/bau {vault_num}`...", "INFO")
-        try:
-            eng.send_chat(f"/bau {vault_num}")
-        except Exception:
-            pass
-        if not _sleep_check(0.7, stop_event):
-            return False, ""
-
     cur_map, _, _ = _read_pos(eng)
     town_order = resolve_vault_town_order(str(cfg.get("town", "auto")), cur_map)
 
@@ -324,6 +315,7 @@ def _open_warehouse_in_town(
     except Exception:
         pass
 
+    bau_sent = False
     for town_key in town_order:
         if time.time() >= deadline or (stop_event is not None and stop_event.is_set()):
             return False, ""
@@ -358,6 +350,17 @@ def _open_warehouse_in_town(
                     break
             if not warped:
                 continue
+
+        # Gửi `/bau N` SAU khi đã về tới thành an toàn (ngoài thành lệnh /bau bị server bỏ qua)
+        if vault_num > 0 and not bau_sent:
+            bau_sent = True
+            _log(f"🏦 [Gom Bùa] Chuyển kho sang `/bau {vault_num}` tại {label}...", "INFO")
+            try:
+                eng.send_chat(f"/bau {vault_num}")
+            except Exception:
+                pass
+            if not _sleep_check(0.7, stop_event):
+                return False, ""
 
         # Tìm Thủ Kho trong tầm nhìn hoặc đi tới tọa độ Thủ Kho chuẩn
         npc = eng.find_vault_keeper_npc() if hasattr(eng, "find_vault_keeper_npc") else {}
@@ -514,40 +517,41 @@ def execute_talisman_gather(
             )
             if ok_wh:
                 opened_wh_here = (not wh_was_open) or int(conf.get("vault_number", 0) or 0) > 0
-                # Gom chồng trong Kho trước khi cất thêm để tối ưu ô trống
-                if conf.get("stack_in_inventory", True) and hasattr(eng, "stack_talismans"):
-                    st_wh = eng.stack_talismans(inc_luck, inc_chaos) or {}
-                    stacked_moves += int(st_wh.get("moved", 0) or 0)
-                    _sleep_check(0.3, stop_event)
+                try:
+                    # Gom chồng trong Kho trước khi cất thêm để tối ưu ô trống
+                    if conf.get("stack_in_inventory", True) and hasattr(eng, "stack_talismans"):
+                        st_wh = eng.stack_talismans(inc_luck, inc_chaos) or {}
+                        stacked_moves += int(st_wh.get("moved", 0) or 0)
+                        _sleep_check(0.3, stop_event)
 
-                _st("CẤT BÙA VÀO KHO")
-                prefer_ext = bool(conf.get("prefer_ext_warehouse", False))
-                for _round in range(3):
-                    if time.time() >= deadline or (stop_event is not None and stop_event.is_set()):
-                        break
-                    dep = eng.deposit_talismans_to_warehouse(inc_luck, inc_chaos, prefer_ext, 64) or {}
-                    dm = int(dep.get("deposited", 0) or 0)
-                    deposited_count += dm
-                    for d in (dep.get("details") or []):
-                        mode_lbl = "gộp vào ô kho" if d.get("merged") else "cất vào ô kho"
-                        _log(
-                            f"🏦 [Hướng B] {d.get('name', 'Bùa')} (x{d.get('count', 1)}): "
-                            f"túi ô {d.get('fromSlot')} ➔ {mode_lbl} {d.get('toSlot')}",
-                            "SUCCESS",
-                        )
-                    if dep.get("warehouseFull"):
-                        _log("⚠️ [Gom Bùa] Kho đồ đã hết ô trống, dừng cất kho.", "WARN")
-                        break
-                    if dm == 0 or int(dep.get("remainingInInventory", 0) or 0) == 0:
-                        break
-                    if not _sleep_check(0.4, stop_event):
-                        break
-
-                if conf.get("close_warehouse_after", True) and opened_wh_here and hasattr(eng, "close_warehouse_window"):
-                    try:
-                        eng.close_warehouse_window()
-                    except Exception:
-                        pass
+                    _st("CẤT BÙA VÀO KHO")
+                    prefer_ext = bool(conf.get("prefer_ext_warehouse", False))
+                    for _round in range(3):
+                        if time.time() >= deadline or (stop_event is not None and stop_event.is_set()):
+                            break
+                        dep = eng.deposit_talismans_to_warehouse(inc_luck, inc_chaos, prefer_ext, 64) or {}
+                        dm = int(dep.get("deposited", 0) or 0)
+                        deposited_count += dm
+                        for d in (dep.get("details") or []):
+                            mode_lbl = "gộp vào ô kho" if d.get("merged") else "cất vào ô kho"
+                            _log(
+                                f"🏦 [Hướng B] {d.get('name', 'Bùa')} (x{d.get('count', 1)}): "
+                                f"túi ô {d.get('fromSlot')} ➔ {mode_lbl} {d.get('toSlot')}",
+                                "SUCCESS",
+                            )
+                        if dep.get("warehouseFull"):
+                            _log("⚠️ [Gom Bùa] Kho đồ đã hết ô trống, dừng cất kho.", "WARN")
+                            break
+                        if dm == 0 or int(dep.get("remainingInInventory", 0) or 0) == 0:
+                            break
+                        if not _sleep_check(0.4, stop_event):
+                            break
+                finally:
+                    if conf.get("close_warehouse_after", True) and opened_wh_here and hasattr(eng, "close_warehouse_window"):
+                        try:
+                            eng.close_warehouse_window()
+                        except Exception:
+                            pass
             else:
                 _log("⚠️ [Gom Bùa] Không mở được Kho đồ (Thủ Kho) — đã hoàn tất phần Hướng A trong túi.", "WARN")
 

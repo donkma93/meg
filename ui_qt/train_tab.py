@@ -66,6 +66,7 @@ class TrainTabQt(QWidget):
         on_open_slot_config: Optional[Callable[[int], None]] = None,
         on_add_slot: Optional[Callable[[], None]] = None,
         on_remove_slot: Optional[Callable[[], None]] = None,
+        on_delete_slot: Optional[Callable[[int], None]] = None,
         on_telegram_config: Optional[Callable[[], None]] = None,
         on_party_config: Optional[Callable[[], None]] = None,
         on_pk_report_config: Optional[Callable[[], None]] = None,
@@ -92,6 +93,7 @@ class TrainTabQt(QWidget):
         self.on_open_slot_config = on_open_slot_config
         self.on_add_slot = on_add_slot
         self.on_remove_slot = on_remove_slot
+        self.on_delete_slot = on_delete_slot
         self.on_telegram_config = on_telegram_config
         self.on_party_config = on_party_config
         self.on_pk_report_config = on_pk_report_config
@@ -223,7 +225,7 @@ class TrainTabQt(QWidget):
             hdr.setSectionResizeMode(col, QHeaderView.Interactive if col in (2, 3, 4, 5, 8) else QHeaderView.Fixed)
 
         # Cột cố định + tỷ lệ cân đối tự co giãn đều trên mọi độ phân giải (1200px / 1920px / 2560px)
-        self._fixed_cols = {0: 46, 1: 52, 6: 66, 7: 84, 9: 246}
+        self._fixed_cols = {0: 66, 1: 52, 6: 66, 7: 84, 9: 246}
         self._flex_weights = {
             2: (0.31, 195),  # Tiến trình Game (PID)
             3: (0.15, 124),  # Cấu hình (hiển thị trọn vẹn "Config 10")
@@ -273,11 +275,32 @@ class TrainTabQt(QWidget):
         self.table.insertRow(r)
         self.table.setRowHeight(r, 38)
 
-        # Col 0: #01
-        it_num = QTableWidgetItem(f"#{slot_idx:02d}")
-        it_num.setTextAlignment(Qt.AlignCenter)
-        it_num.setForeground(QBrush(QColor("#38bdf8")))
-        self.table.setItem(r, 0, it_num)
+        # Col 0: [✕] #01 (nút xóa slot bất kỳ ở đầu dòng + số thứ tự slot)
+        num_w = QWidget()
+        num_w.setObjectName("CellBox")
+        num_lay = QHBoxLayout(num_w)
+        num_lay.setContentsMargins(4, 0, 4, 0)
+        num_lay.setSpacing(3)
+        num_lay.setAlignment(Qt.AlignVCenter | Qt.AlignCenter)
+
+        btn_del = QPushButton("✕")
+        btn_del.setFixedSize(18, 18)
+        btn_del.setCursor(Qt.PointingHandCursor)
+        btn_del.setToolTip(f"Xóa Slot #{slot_idx:02d}")
+        btn_del.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #64748b; "
+            "font-size: 11px; font-weight: 700; padding: 0px; border-radius: 3px; }"
+            "QPushButton:hover { background: #3f1520; color: #fb7185; }"
+        )
+        btn_del.clicked.connect(lambda _=False, s=slot_idx: self.on_delete_slot and self.on_delete_slot(s))
+
+        lbl_num = QLabel(f"#{slot_idx:02d}")
+        lbl_num.setAlignment(Qt.AlignCenter)
+        lbl_num.setStyleSheet("color: #38bdf8; font-weight: 700; background: transparent;")
+
+        num_lay.addWidget(btn_del)
+        num_lay.addWidget(lbl_num)
+        self.table.setCellWidget(r, 0, num_w)
 
         # Col 1: Class badge (pure QTableWidgetItem — 0 child widgets!)
         it_cls = QTableWidgetItem("MU")
@@ -378,9 +401,11 @@ class TrainTabQt(QWidget):
         al.addWidget(btn_run)
         self.table.setCellWidget(r, 9, act_w)
 
+        init_pid = getattr(ctrl, "assigned_pid", None) if ctrl else None
         self._rows[slot_idx] = {
             "row": r,
-            "it_num": it_num,
+            "lbl_num": lbl_num,
+            "btn_del": btn_del,
             "it_cls": it_cls,
             "cb_proc": cb_proc,
             "cb_prof": cb_prof,
@@ -393,9 +418,11 @@ class TrainTabQt(QWidget):
             "btn_run": btn_run,
             "is_running": False,
             "auto_add_point": bool(getattr(ctrl, "auto_add_point", False)) if ctrl else False,
-            "connected": False,
+            "connected": bool(init_pid),
+            "assigned_pid": int(init_pid) if init_pid else None,
         }
         self._row_state_cache[slot_idx] = {}
+        self.refresh_process_dropdowns()
         self._update_summary()
 
     @staticmethod
@@ -415,6 +442,18 @@ class TrainTabQt(QWidget):
         self._row_state_cache.pop(last_idx, None)
         if info is not None:
             self.table.removeRow(info["row"])
+        self.refresh_process_dropdowns()
+        self._update_summary()
+
+    def rebuild_rows(self, controllers: list):
+        """Dựng lại toàn bộ bảng sau khi xóa 1 slot bất kỳ và đánh lại số thứ tự 1..N."""
+        self.controllers = controllers
+        self.table.setRowCount(0)
+        self._rows.clear()
+        self._row_state_cache.clear()
+        for ctrl in self.controllers:
+            self.add_slot_row(ctrl.slot_idx, ctrl)
+        self.refresh_process_dropdowns()
         self._update_summary()
 
     def set_slot_point_state(self, slot_idx: int, enabled: bool):
@@ -434,6 +473,73 @@ class TrainTabQt(QWidget):
         m = _PID_RE.search(text)
         return int(m.group(1)) if m else None
 
+    def _get_assigned_pids_by_slot(self) -> Dict[int, int]:
+        """Thu thập map {slot_idx: pid} của tất cả slot đang gán game."""
+        assigned: Dict[int, int] = {}
+        for ctrl in (self.controllers or []):
+            p = getattr(ctrl, "assigned_pid", None)
+            if p:
+                assigned[int(ctrl.slot_idx)] = int(p)
+        for s_idx, info in self._rows.items():
+            if s_idx not in assigned:
+                p = info.get("assigned_pid")
+                if p:
+                    assigned[int(s_idx)] = int(p)
+        return assigned
+
+    def refresh_process_dropdowns(self):
+        """Cập nhật dropdown từng slot: ẨN toàn bộ PID đã được slot khác chọn (chỉ giữ PID của chính slot đó + các PID chưa gán)."""
+        assigned_map = self._get_assigned_pids_by_slot()
+        pid_to_opt: Dict[int, str] = {}
+        for opt in self.process_options:
+            p = self._extract_pid(opt)
+            if p is not None:
+                pid_to_opt[p] = opt
+
+        for slot_idx, info in self._rows.items():
+            cb: QComboBox = info["cb_proc"]
+            my_pid = assigned_map.get(slot_idx)
+            other_pids = {p for s, p in assigned_map.items() if s != slot_idx and p is not None}
+
+            # Lọc danh sách: giữ "--", giữ các PID chưa gán cho slot khác (bao gồm PID của chính slot này)
+            slot_opts: List[str] = []
+            for opt in self.process_options:
+                op = self._extract_pid(opt)
+                if op is not None and op in other_pids:
+                    continue
+                slot_opts.append(opt)
+            if not slot_opts:
+                slot_opts = ["--"]
+
+            cur = cb.currentText()
+            cur_pid = self._extract_pid(cur)
+
+            if my_pid is not None:
+                if my_pid in pid_to_opt:
+                    target_text = pid_to_opt[my_pid]
+                elif cur and cur != "--" and cur_pid == my_pid:
+                    target_text = cur
+                else:
+                    target_text = f"MEGAMU (PID {my_pid})"
+                if target_text not in slot_opts:
+                    slot_opts.append(target_text)
+            else:
+                target_text = "--"
+
+            existing_items = [cb.itemText(i) for i in range(cb.count())]
+            if existing_items == slot_opts and cur == target_text:
+                continue
+
+            cb.blockSignals(True)
+            cb.clear()
+            cb.addItems(slot_opts)
+            if cb.findText(target_text) >= 0:
+                cb.setCurrentText(target_text)
+            else:
+                cb.setCurrentText("--")
+            cb.blockSignals(False)
+            self._row_state_cache.setdefault(slot_idx, {})["disp_proc"] = cb.currentText()
+
     def update_process_options_all(self, options: List[str]):
         # Loại trùng theo PID (mỗi PID chỉ giữ đúng 1 nhãn mới nhất)
         deduped: List[str] = []
@@ -452,35 +558,8 @@ class TrainTabQt(QWidget):
         if not deduped:
             deduped = ["--"]
 
-        if deduped == self.process_options:
-            return
         self.process_options = deduped
-        pid_to_opt = {}
-        for opt in deduped:
-            p = self._extract_pid(opt)
-            if p is not None:
-                pid_to_opt[p] = opt
-
-        for slot_idx, info in self._rows.items():
-            cb: QComboBox = info["cb_proc"]
-            cur = cb.currentText()
-            cur_pid = self._extract_pid(cur)
-            cb.blockSignals(True)
-            cb.clear()
-            cb.addItems(deduped)
-            if cur and cb.findText(cur) >= 0:
-                cb.setCurrentText(cur)
-            elif cur_pid is not None and cur_pid in pid_to_opt:
-                # Cùng PID nhưng đổi tên/server (VD: Sv2 -> Sv30): cập nhật sang nhãn mới, KHÔNG thêm nhãn cũ!
-                new_label = pid_to_opt[cur_pid]
-                cb.setCurrentText(new_label)
-                self._row_state_cache.setdefault(slot_idx, {})["disp_proc"] = new_label
-            elif cur and cur != "--" and info.get("connected"):
-                cb.addItem(cur)
-                cb.setCurrentText(cur)
-            else:
-                cb.setCurrentText("--")
-            cb.blockSignals(False)
+        self.refresh_process_dropdowns()
 
     def update_profile_options_all(self, options: List[str]):
         new_opts = list(options or [])
@@ -500,6 +579,7 @@ class TrainTabQt(QWidget):
     def update_slots_data(self, dirty_slots: List[Dict[str, Any]]):
         if not dirty_slots:
             return
+        pid_assignment_changed = False
         for s_data in dirty_slots:
             idx = s_data.get("slot_idx")
             info = self._rows.get(idx)
@@ -528,16 +608,20 @@ class TrainTabQt(QWidget):
 
             # 2. PID / Process combo
             pid = s_data.get("assigned_pid")
+            norm_pid = int(pid) if pid else None
             c_name = s_data.get("char_name", "---")
-            info["connected"] = bool(pid)
-            if pid:
+            info["connected"] = bool(norm_pid)
+            if info.get("assigned_pid") != norm_pid:
+                info["assigned_pid"] = norm_pid
+                pid_assignment_changed = True
+            if norm_pid:
                 matched = None
                 for opt in self.process_options:
-                    if f"({pid})" in opt or f"(PID {pid})" in opt or opt.endswith(f"{pid})"):
+                    if f"({norm_pid})" in opt or f"(PID {norm_pid})" in opt or opt.endswith(f"{norm_pid})"):
                         matched = opt
                         break
                 disp_proc = matched or (
-                    f"{c_name} (PID {pid})" if (c_name and c_name != "---") else f"MEGAMU (PID {pid})"
+                    f"{c_name} (PID {norm_pid})" if (c_name and c_name != "---") else f"MEGAMU (PID {norm_pid})"
                 )
             else:
                 disp_proc = "--"
@@ -546,16 +630,17 @@ class TrainTabQt(QWidget):
                 cache["disp_proc"] = disp_proc
                 cb = info["cb_proc"]
                 cb.blockSignals(True)
-                if pid:
+                if norm_pid:
                     # Xóa nhãn cũ trùng PID trước khi đặt nhãn mới (tránh trùng Sv2 + Sv30 cùng 1 PID)
                     for row_i in range(cb.count() - 1, -1, -1):
                         it_txt = cb.itemText(row_i)
-                        if it_txt != disp_proc and self._extract_pid(it_txt) == pid:
+                        if it_txt != disp_proc and self._extract_pid(it_txt) == norm_pid:
                             cb.removeItem(row_i)
                 if cb.findText(disp_proc) < 0:
                     cb.addItem(disp_proc)
                 cb.setCurrentText(disp_proc)
                 cb.blockSignals(False)
+                pid_assignment_changed = True
 
             # 3. Profile
             prof = s_data.get("profile")
@@ -632,7 +717,11 @@ class TrainTabQt(QWidget):
                 btn.setProperty("tone", "danger" if is_running else "success")
                 btn.style().unpolish(btn)
                 btn.style().polish(btn)
-                info["it_num"].setForeground(QBrush(QColor("#2dd4bf" if is_running else "#38bdf8")))
+                lbl_num = info.get("lbl_num")
+                if lbl_num is not None:
+                    lbl_num.setStyleSheet(
+                        f"color: {'#2dd4bf' if is_running else '#38bdf8'}; font-weight: 700; background: transparent;"
+                    )
 
             # 9. Auto add point
             if "auto_add_point" in s_data:
@@ -640,6 +729,8 @@ class TrainTabQt(QWidget):
                 if info["auto_add_point"] != pt_on:
                     self.set_slot_point_state(idx, pt_on)
 
+        if pid_assignment_changed:
+            self.refresh_process_dropdowns()
         self._update_summary()
 
     def _update_summary(self):

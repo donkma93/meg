@@ -1,15 +1,30 @@
 # -*- coding: utf-8 -*-
 """
 MEGAMU DASHBOARD - MODULAR UI PACKAGE
+Lazy-loads legacy CustomTkinter/Tkinter views so Qt6 native builds
+importing `ui.state` or `ui.engine_sync` do not require `customtkinter`.
 """
 
 from ui.theme import Colors, Fonts
 from ui.state import AppStateManager
-from ui.components.icons import UiIconFactory
-from ui.components.dropdown import ModernDropdown
-from ui.components.cards import CompactSlotCard
-from ui.views.train_view import TrainSlotsView
-from ui.views.profiles_view import ProfilesConfigView
-from ui.views.autologin_view import AutoLoginView
-from ui.views.event_view import EventsView
-from ui.views.logs_view import LogsAndToolsView
+
+_LAZY_EXPORTS = {
+    "UiIconFactory": ("ui.components.icons", "UiIconFactory"),
+    "ModernDropdown": ("ui.components.dropdown", "ModernDropdown"),
+    "CompactSlotCard": ("ui.components.cards", "CompactSlotCard"),
+    "TrainSlotsView": ("ui.views.train_view", "TrainSlotsView"),
+    "ProfilesConfigView": ("ui.views.profiles_view", "ProfilesConfigView"),
+    "AutoLoginView": ("ui.views.autologin_view", "AutoLoginView"),
+    "EventsView": ("ui.views.event_view", "EventsView"),
+    "LogsAndToolsView": ("ui.views.logs_view", "LogsAndToolsView"),
+}
+
+
+def __getattr__(name):
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module 'ui' has no attribute {name!r}")
+    mod_name, attr_name = target
+    import importlib
+    mod = importlib.import_module(mod_name)
+    return getattr(mod, attr_name)

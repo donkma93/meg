@@ -778,11 +778,18 @@ class TelegramConfigDialogQt(QDialog):
 class UpdateDialogQt(QDialog):
     """Hộp thoại thông báo và tự động tải nâng cấp phiên bản mới trên Qt6."""
 
-    def __init__(self, update_info: Dict[str, Any], current_version: str = "v1.6.6", parent=None):
+    _sig_progress = Signal(int, str)
+    _sig_done = Signal(str)
+    _sig_fail = Signal()
+
+    def __init__(self, update_info: Dict[str, Any], current_version: str = "v1.7.1", parent=None):
         super().__init__(parent)
         self.update_info = update_info or {}
         self.current_version = current_version
         self._is_downloading = False
+        self._sig_progress.connect(self._on_progress_ui)
+        self._sig_done.connect(self._on_download_done_ui)
+        self._sig_fail.connect(self._on_download_fail_ui)
         self.setWindowTitle("🔄 Cập Nhật Phiên Bản Mới")
         self.resize(560, 520)
 
@@ -899,6 +906,43 @@ class UpdateDialogQt(QDialog):
         except Exception:
             pass
 
+    def _on_progress_ui(self, pct: int, text: str):
+        self.pbar.setValue(pct)
+        self.lbl_status.setText(text)
+
+    def _on_download_done_ui(self, payload_path: str):
+        from pathlib import Path
+        from PySide6.QtCore import QTimer
+        import updater
+
+        self.pbar.setValue(100)
+        self.lbl_status.setText("✅ Tải hoàn tất! Đang thay thế file và khởi động lại...")
+
+        def _do_restart():
+            try:
+                updater.apply_exe_update_and_restart(Path(payload_path))
+            except Exception as e:
+                self._is_downloading = False
+                self.lbl_status.setText(f"Lỗi khởi động lại: {e}")
+                self.b_update.setEnabled(True)
+                self.b_update.setText("Thử Lại")
+                self.b_close.setEnabled(True)
+
+        QTimer.singleShot(800, _do_restart)
+
+    def _on_download_fail_ui(self):
+        self._is_downloading = False
+        self.pbar.setValue(0)
+        self.lbl_status.setText("❌ Tải cập nhật thất bại!")
+        self.b_update.setEnabled(True)
+        self.b_update.setText("🔄 Thử Lại")
+        self.b_close.setEnabled(True)
+        QMessageBox.warning(
+            self,
+            "Lỗi Tải Cập Nhật",
+            "Không thể tải bản cập nhật từ GitHub. Vui lòng kiểm tra kết nối mạng hoặc mở link web.",
+        )
+
     def _start_download_and_apply(self):
         if self._is_downloading:
             return
@@ -907,7 +951,6 @@ class UpdateDialogQt(QDialog):
             self.lbl_status.setText("Không tìm thấy link tải bản cập nhật.")
             return
 
-        import threading
         import tempfile
         from pathlib import Path
         import updater
@@ -920,56 +963,26 @@ class UpdateDialogQt(QDialog):
 
         def _worker():
             temp_dir = Path(tempfile.gettempdir())
-            target_exe = temp_dir / "MEGAMU_Update_Payload.exe"
+            is_zip = str(download_url).lower().split("?")[0].endswith(".zip")
+            target_payload = temp_dir / ("MEGAMU_Update_Payload.zip" if is_zip else "MEGAMU_Update_Payload.exe")
 
             def _progress(downloaded: int, total: int):
                 if total > 0:
                     pct = int(min(100, max(0, (downloaded / total) * 100)))
                     mb_dl = downloaded / (1024 * 1024)
                     mb_tot = total / (1024 * 1024)
-                    def _ui():
-                        self.pbar.setValue(pct)
-                        self.lbl_status.setText(f"Đang tải xuống: {pct}% ({mb_dl:.1f} MB / {mb_tot:.1f} MB)")
-                    from PySide6.QtCore import QTimer
-                    QTimer.singleShot(0, _ui)
+                    self._sig_progress.emit(pct, f"Đang tải xuống: {pct}% ({mb_dl:.1f} MB / {mb_tot:.1f} MB)")
 
             ok = updater.download_file_with_progress(
                 url=download_url,
-                dest_path=target_exe,
+                dest_path=target_payload,
                 progress_callback=_progress
             )
 
-            if ok and target_exe.exists() and target_exe.stat().st_size > 1000000:
-                def _success():
-                    self.pbar.setValue(100)
-                    self.lbl_status.setText("✅ Tải hoàn tất! Đang thay thế file và khởi động lại...")
-                    from PySide6.QtCore import QTimer
-                    def _do_restart():
-                        try:
-                            updater.apply_exe_update_and_restart(target_exe)
-                        except Exception as e:
-                            self.lbl_status.setText(f"Lỗi khởi động lại: {e}")
-                            self.b_update.setEnabled(True)
-                            self.b_update.setText("Thử Lại")
-                            self.b_close.setEnabled(True)
-                    QTimer.singleShot(1000, _do_restart)
-                from PySide6.QtCore import QTimer
-                QTimer.singleShot(0, _success)
+            if ok and target_payload.exists() and target_payload.stat().st_size > 1_000_000:
+                self._sig_done.emit(str(target_payload))
             else:
-                def _fail():
-                    self._is_downloading = False
-                    self.pbar.setValue(0)
-                    self.lbl_status.setText("❌ Tải cập nhật thất bại!")
-                    self.b_update.setEnabled(True)
-                    self.b_update.setText("🔄 Thử Lại")
-                    self.b_close.setEnabled(True)
-                    QMessageBox.warning(
-                        self,
-                        "Lỗi Tải Cập Nhật",
-                        "Không thể tải bản cập nhật từ GitHub. Vui lòng kiểm tra kết nối mạng hoặc mở link web."
-                    )
-                from PySide6.QtCore import QTimer
-                QTimer.singleShot(0, _fail)
+                self._sig_fail.emit()
 
         threading.Thread(target=_worker, name="QtUpdateWorker", daemon=True).start()
 

@@ -31,8 +31,13 @@ import struct
 import ctypes
 from ctypes import wintypes
 import threading
-import tkinter as tk
-from tkinter import ttk, messagebox
+try:
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+except ImportError:
+    tk = None
+    ttk = None
+    messagebox = None
 from typing import Dict, Any, List, Optional, Tuple
 
 try:
@@ -645,7 +650,7 @@ class Win32MemoryScanner:
 # GUI APPLICATION (Tkinter Modern Dark Dashboard)
 # =============================================================================
 
-class ReaHunterApp(tk.Tk):
+class ReaHunterApp(tk.Tk if tk is not None else object):
     def __init__(self):
         super().__init__()
         self.title("MEGAMU REA Hunter v3.1 - Radar Viewport & Săn Quái Chỉ Định [Crash-Proof]")

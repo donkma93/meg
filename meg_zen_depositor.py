@@ -465,7 +465,8 @@ def execute_auto_zen_deposit(
 
     pinfo = core.get_player_info(max_age=0.2) or {}
     cur_map = int(pinfo.get("mapId", -1))
-    town_key = resolve_vault_town_order(conf.get("town", "auto"), cur_map)[0]
+    town_order = resolve_vault_town_order(conf.get("town", "auto"), cur_map)
+    town_key = town_order[0]
 
     total_deposited = 0
     deposited_by_vault: Dict[int, int] = {}
@@ -474,7 +475,13 @@ def execute_auto_zen_deposit(
     wh_opened = False
 
     try:
-        wh_opened = _open_vault_keeper(core, town_key, stop_event, _log, _status)
+        for cand_town in town_order:
+            if _is_stopped(stop_event):
+                break
+            if _open_vault_keeper(core, cand_town, stop_event, _log, _status):
+                town_key = cand_town
+                wh_opened = True
+                break
         if not wh_opened:
             return {
                 "ok": False,
@@ -576,10 +583,10 @@ def execute_auto_zen_deposit(
                     break
                 chk = core.get_warehouse_zen_info() or {}
                 if chk.get("ok"):
-                    new_p = int(chk.get("playerZen", p_zen_now))
-                    new_v = int(chk.get("vaultZen", v_zen_now))
-                    delta_p = p_zen_now - new_p
-                    delta_v = new_v - v_zen_now
+                    new_p = int(chk.get("playerZen", -1))
+                    new_v = int(chk.get("vaultZen", -1))
+                    delta_p = (p_zen_now - new_p) if new_p >= 0 else 0
+                    delta_v = (new_v - v_zen_now) if new_v >= 0 else 0
                     if delta_p > 0 or delta_v > 0:
                         actual_dep = delta_p if delta_p > 0 else delta_v
                         confirmed = True

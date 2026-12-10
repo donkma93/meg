@@ -260,6 +260,11 @@ def _move_towards_with_guard_scan(
             try:
                 g = eng.find_guard_npc() or {}
                 if g.get("found"):
+                    if hasattr(eng, "stop_auto_move"):
+                        try:
+                            eng.stop_auto_move()
+                        except Exception:
+                            pass
                     return True, g
             except Exception:
                 pass

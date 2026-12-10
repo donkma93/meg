@@ -230,8 +230,9 @@ class ProfilesTabQt(QWidget):
         cfg = self.persistence_mgr.load_single_profile(idx)
         cfg["respawn_delay"] = int(self.spin_respawn.value())
 
+        old_stages = cfg.get("stages") or []
         new_stages = []
-        for row in self.editor_rows:
+        for r_idx, row in enumerate(self.editor_rows):
             min_s = row["min"].text().strip()
             max_s = row["max"].text().strip()
             map_s = row["map"].currentText().strip()
@@ -239,13 +240,15 @@ class ProfilesTabQt(QWidget):
             y_s = row["y"].text().strip()
             if min_s and max_s and map_s and x_s and y_s:
                 try:
-                    new_stages.append({
+                    base_st = dict(old_stages[r_idx]) if r_idx < len(old_stages) and isinstance(old_stages[r_idx], dict) else {}
+                    base_st.update({
                         "min_level": int(min_s),
                         "max_level": int(max_s),
                         "map_name": map_s,
                         "x": int(x_s),
                         "y": int(y_s),
                     })
+                    new_stages.append(base_st)
                 except Exception:
                     pass
         cfg["stages"] = new_stages

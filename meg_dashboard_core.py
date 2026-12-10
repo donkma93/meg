@@ -1439,10 +1439,11 @@ class ConfigPersistenceManager:
         interval_ms: Optional[int] = None,
         max_duration_s: float = 15.0,
         zero_confirm: bool = True,
-        stagger_ms: int = 0,
-        clock_offset_ms: float = 0.0,
+        stagger_ms: Optional[int] = None,
+        clock_offset_ms: Optional[float] = None,
     ):
-        """Lưu cấu hình Lịch Trình Auto Double Goer / Mirror kèm danh sách tài khoản được chọn."""
+        """Lưu cấu hình Lịch Trình Auto Double Goer / Mirror kèm danh sách tài khoản được chọn.
+        Giữ nguyên stagger_ms và clock_offset_ms đã học nếu người gọi không truyền đè."""
         if isinstance(auto_schedule, dict):
             cfg_dict = auto_schedule
             auto_prep_before = cfg_dict.get("auto_prep_before", True)
@@ -1453,8 +1454,10 @@ class ConfigPersistenceManager:
             iv_val = cfg_dict.get("interval_ms", cfg_dict.get("snipe_interval_ms", 10))
             interval_ms = int(iv_val) if iv_val is not None else 10
             max_duration_s = cfg_dict.get("max_duration_s", 15.0)
-            stagger_ms = int(cfg_dict.get("stagger_ms", 0) or 0)
-            clock_offset_ms = float(cfg_dict.get("clock_offset_ms", 0.0) or 0.0)
+            if "stagger_ms" in cfg_dict and cfg_dict["stagger_ms"] is not None:
+                stagger_ms = int(cfg_dict["stagger_ms"])
+            if "clock_offset_ms" in cfg_dict and cfg_dict["clock_offset_ms"] is not None:
+                clock_offset_ms = float(cfg_dict["clock_offset_ms"])
             if selected_slots is None and "selected_slots" in cfg_dict:
                 selected_slots = cfg_dict["selected_slots"]
             auto_schedule = cfg_dict.get("auto_schedule", True)
@@ -1468,6 +1471,9 @@ class ConfigPersistenceManager:
                         store = json.loads(MIRROR_CONFIG_FILE.read_text(encoding="utf-8"))
                     except Exception:
                         pass
+                prev_sched = store.get("schedule") if isinstance(store.get("schedule"), dict) else {}
+                eff_stagger = int(prev_sched.get("stagger_ms", -1)) if stagger_ms is None else int(stagger_ms)
+                eff_offset = float(prev_sched.get("clock_offset_ms", 0.0)) if clock_offset_ms is None else float(clock_offset_ms)
                 store["schedule"] = {
                     "auto_schedule": bool(auto_schedule),
                     "auto_prep_before": bool(auto_prep_before),
@@ -1477,8 +1483,8 @@ class ConfigPersistenceManager:
                     "prefire_sec": float(prefire_sec),
                     "interval_ms": int(interval_ms),
                     "snipe_interval_ms": int(interval_ms),
-                    "stagger_ms": int(stagger_ms),
-                    "clock_offset_ms": float(clock_offset_ms),
+                    "stagger_ms": eff_stagger,
+                    "clock_offset_ms": eff_offset,
                     "max_duration_s": float(max_duration_s),
                     "interval_hours": 2,
                     "prep_minutes_before": 5,
@@ -1513,6 +1519,48 @@ class ConfigPersistenceManager:
                 tmp.replace(MIRROR_CONFIG_FILE)
             except Exception:
                 pass
+
+    @classmethod
+    def load_devil_config(cls) -> Dict[str, Any]:
+        """Đọc cấu hình Devil Square dùng chung từ config/devil_config.json."""
+        defaults = {
+            "enabled": False,
+            "min_level": 1,
+            "max_level": 400,
+            "spot_x": 136,
+            "spot_y": 91,
+        }
+        devil_file = CONFIG_DIR / "devil_config.json"
+        with cls._lock:
+            if devil_file.exists():
+                try:
+                    data = json.loads(devil_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        defaults.update(data)
+                except Exception:
+                    pass
+        return defaults
+
+    @classmethod
+    def save_devil_config(cls, cfg: Dict[str, Any]) -> bool:
+        """Lưu cấu hình Devil Square dùng chung ra config/devil_config.json."""
+        devil_file = CONFIG_DIR / "devil_config.json"
+        with cls._lock:
+            try:
+                devil_file.parent.mkdir(parents=True, exist_ok=True)
+                data = {
+                    "enabled": bool(cfg.get("enabled", False)),
+                    "min_level": int(cfg.get("min_level", 1) or 1),
+                    "max_level": int(cfg.get("max_level", 400) or 400),
+                    "spot_x": int(cfg.get("spot_x", 136) or 136),
+                    "spot_y": int(cfg.get("spot_y", 91) or 91),
+                }
+                tmp = devil_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(devil_file)
+                return True
+            except Exception:
+                return False
 
     @classmethod
     def load_mirror_combat_spots(cls) -> Dict[str, List[int]]:
@@ -2066,7 +2114,7 @@ class SlotController:
 
     def detach(self):
         """Ngắt kết nối."""
-        self.stop_moss()
+        self.stop_moss(resume_train=False)
         if hasattr(self, "stop_mirror_auto"):
             self.stop_mirror_auto()
         if hasattr(self, "stop_mirror_turbo_sniping"):
@@ -3087,11 +3135,11 @@ class SlotController:
         self.moss_worker_thread.start()
         return True
 
-    def stop_moss(self):
+    def stop_moss(self, resume_train: bool = True):
         """Dừng Auto Quay Moss cho riêng slot này và đóng cửa sổ giải phóng tài nguyên."""
         if self.moss_running:
             self.moss_running = False
-            eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if MegDirectEngine else None)
+            eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if (MegDirectEngine and self.assigned_pid) else None)
             if eng and eng.is_ready:
                 try:
                     eng.reset_moss_ui(self.moss_category)
@@ -3101,13 +3149,41 @@ class SlotController:
             self.app.update_moss_slot_ui_state(self.slot_idx, is_running=False)
             self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] ⏹️ Đã dừng Auto Quay Moss và đóng giao diện an toàn.")
 
-            # Khôi phục Auto Train nếu trước đó bị tạm dừng bởi sự kiện Moss
+            # Khôi phục Auto Train nếu trước đó bị tạm dừng bởi sự kiện Moss (KHÔNG khôi phục khi đang detach/đóng app)
             if getattr(self, "moss_paused_worker", False):
                 self.moss_paused_worker = False
-                def _resume_train_stop():
-                    self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] 🔄 Tự động khôi phục Auto Train quay lại bãi train...")
-                    self.start_auto()
-                self.app.after(1000, _resume_train_stop)
+                if resume_train and self.assigned_pid:
+                    def _resume_train_stop():
+                        if not self.assigned_pid or not getattr(self.app, "running", True):
+                            return
+                        self.app.append_moss_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] 🔄 Tự động khôi phục Auto Train quay lại bãi train...")
+                        self.start_auto()
+                    self.app.after(1000, _resume_train_stop)
+
+    def enter_devil_square(self) -> bool:
+        """Gửi lệnh vào Devil Square ngay cho slot này qua MegDirectEngine.enter_devil."""
+        if not self.assigned_pid or not psutil.pid_exists(self.assigned_pid):
+            return False
+        eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if MegDirectEngine else None)
+        if not eng:
+            return False
+        if not getattr(eng, "is_ready", False):
+            try:
+                eng.attach()
+            except Exception:
+                return False
+        try:
+            res = eng.enter_devil(ticket_preference=getattr(self, "devil_ticket_type", "auto")) or {}
+            ok = bool(res.get("ok") or res.get("success"))
+            self.app.log_message(
+                f"[Slot {self.slot_idx:02d} - {self.char_name}] 🔥 Vào Devil Square: "
+                + ("Đã gửi lệnh vào DS ✓" if ok else f"Chưa vào được ({res.get('error') or res.get('message') or 'không có vé / chưa mở cổng'})"),
+                "SUCCESS" if ok else "WARNING",
+            )
+            return ok
+        except Exception as e:
+            self.app.log_message(f"[Slot {self.slot_idx:02d}] Lỗi vào Devil Square: {e}", "ERROR")
+            return False
 
     def _moss_log_disposal_failure(self, res: dict):
         """Ghi log chẩn đoán chi tiết khi không dọn được rác (thường do đang ở safe-zone)."""
@@ -6240,12 +6316,19 @@ class DashboardHeadlessMixin:
         """Gửi lệnh tương tác NPC Lugard cho các tài khoản ĐÃ TÍCH CHỌN."""
         def _clicker():
             cnt = 0
-            for ctrl in self.controllers:
+            for ctrl in list(self.controllers):
                 if not getattr(ctrl, "mirror_enabled", True):
                     continue
                 if ctrl.assigned_pid and psutil.pid_exists(ctrl.assigned_pid):
-                    ctrl.click_mirror_npc()
-                    cnt += 1
+                    try:
+                        ctrl.click_mirror_npc()
+                        cnt += 1
+                    except Exception:
+                        pass
+            self.after(0, lambda c=cnt: self.append_mirror_log(
+                f"👤 Đã gửi lệnh tương tác NPC Lugard cho {c} tài khoản!" if c > 0 else "⚠️ Không có tài khoản Mirror nào đang kết nối để bấm NPC."
+            ))
+        threading.Thread(target=_clicker, name="MirrorClickAllNPC", daemon=True).start()
 
     def stop_all_mirror_auto(self):
         """Dừng Auto Double Goer & Turbo Sniping trên các tài khoản và khóa lượt cướp của đợt hiện tại (chờ đợt kế tiếp)."""
