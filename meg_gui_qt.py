@@ -2687,10 +2687,14 @@ class DashboardAppQt(QMainWindow):
                     pass
             snap = eng.get_quest_state() if getattr(eng, "is_ready", False) else {"ok": False, "error": "Chưa kết nối Frida"}
             summary = summarize_quest_snapshot(snap, self.quest_config)
-            st_txt = summary.get("reason") or (
-                "Hoàn tất ✓" if summary.get("next_action") == "DONE" else "Sẵn sàng chạy"
-            )
-            st_col = "#22c55e" if summary.get("next_action") == "DONE" else ("#f59e0b" if summary.get("reason") else "#38bdf8")
+            if is_running and runner and runner.last_status_text:
+                st_txt = runner.last_status_text
+                st_col = "#2dd4bf"
+            else:
+                st_txt = summary.get("reason") or (
+                    "Hoàn tất ✓" if summary.get("next_action") == "DONE" else "Sẵn sàng chạy"
+                )
+                st_col = "#22c55e" if summary.get("next_action") == "DONE" else ("#f59e0b" if summary.get("reason") else "#38bdf8")
             self._on_quest_slot_status(
                 s_idx,
                 {"running": is_running, "status_text": st_txt, "status_color": st_col, "summary": summary},

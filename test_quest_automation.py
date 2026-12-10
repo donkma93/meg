@@ -178,22 +178,47 @@ class TestQuestSummaryStateMachine(unittest.TestCase):
         s = summarize_quest_snapshot(_snap(cls_id=0, change_up=1, level=400, states={"0": QUEST_STATE_FINISH, "1": QUEST_STATE_FINISH, "2": QUEST_STATE_FINISH, "4": QUEST_STATE_FINISH}))
         self.assertEqual(s["next_action"], "Q5_ACCEPT")
 
-        # 10/10/10 là CHƯA đủ -> vẫn phải tiếp tục Q5_FARM_BARRACKS
+        # 10/10/10 là CHƯA đủ -> vẫn phải tiếp tục Q5_FARM_BARRACKS và hiển thị đủ cả 3 quái
         s_ten = summarize_quest_snapshot(
             _snap(cls_id=0, change_up=1, level=400, states={"0": QUEST_STATE_FINISH, "1": QUEST_STATE_FINISH, "2": QUEST_STATE_FINISH, "4": QUEST_STATE_FINISH, "5": QUEST_STATE_ACCEPT}, kills={str(MONSTER_BALRAM): 10, str(MONSTER_DEATH_SPIRIT): 10, str(MONSTER_SORAM): 10})
         )
         self.assertEqual(s_ten["next_action"], "Q5_FARM_BARRACKS")
-        self.assertIn("/20", s_ten["progress_text"])
+        self.assertEqual(s_ten["current_quest_label"], "Cấp 3 (B2: Balram)")
+        self.assertIn("Balram: 10/20", s_ten["progress_text"])
+        self.assertIn("Death Spirit: 10/20", s_ten["progress_text"])
+        self.assertIn("Soram: 10/20", s_ten["progress_text"])
+
+        # Xong Balram (20/20) -> nhãn chuyển sang Death Spirit, vẫn hiển thị rõ cả 3 quái (Balram ✓, Death Spirit ▶, Soram •)
+        s_ds = summarize_quest_snapshot(
+            _snap(cls_id=0, change_up=1, level=400, states={"0": QUEST_STATE_FINISH, "1": QUEST_STATE_FINISH, "2": QUEST_STATE_FINISH, "4": QUEST_STATE_FINISH, "5": QUEST_STATE_ACCEPT}, kills={str(MONSTER_BALRAM): 20, str(MONSTER_DEATH_SPIRIT): 7, str(MONSTER_SORAM): 0})
+        )
+        self.assertEqual(s_ds["next_action"], "Q5_FARM_BARRACKS")
+        self.assertEqual(s_ds["current_quest_label"], "Cấp 3 (B2: Death Spirit)")
+        self.assertIn("✓ Balram: 20/20", s_ds["progress_text"])
+        self.assertIn("▶ Death Spirit: 7/20", s_ds["progress_text"])
+        self.assertIn("• Soram: 0/20", s_ds["progress_text"])
+
+        # Xong Balram + Death Spirit -> nhãn chuyển sang Soram
+        s_sor = summarize_quest_snapshot(
+            _snap(cls_id=0, change_up=1, level=400, states={"0": QUEST_STATE_FINISH, "1": QUEST_STATE_FINISH, "2": QUEST_STATE_FINISH, "4": QUEST_STATE_FINISH, "5": QUEST_STATE_ACCEPT}, kills={str(MONSTER_BALRAM): 20, str(MONSTER_DEATH_SPIRIT): 20, str(MONSTER_SORAM): 11})
+        )
+        self.assertEqual(s_sor["next_action"], "Q5_FARM_BARRACKS")
+        self.assertEqual(s_sor["current_quest_label"], "Cấp 3 (B2: Soram)")
+        self.assertIn("✓ Balram: 20/20", s_sor["progress_text"])
+        self.assertIn("✓ Death Spirit: 20/20", s_sor["progress_text"])
+        self.assertIn("▶ Soram: 11/20", s_sor["progress_text"])
 
         s = summarize_quest_snapshot(
             _snap(cls_id=0, change_up=1, level=400, states={"0": QUEST_STATE_FINISH, "1": QUEST_STATE_FINISH, "2": QUEST_STATE_FINISH, "4": QUEST_STATE_FINISH, "5": QUEST_STATE_ACCEPT}, kills={str(MONSTER_BALRAM): 20, str(MONSTER_DEATH_SPIRIT): 19, str(MONSTER_SORAM): 20})
         )
         self.assertEqual(s["next_action"], "Q5_FARM_BARRACKS")
+        self.assertEqual(s["current_quest_label"], "Cấp 3 (B2: Death Spirit)")
 
         s = summarize_quest_snapshot(
             _snap(cls_id=0, change_up=1, level=400, states={"0": QUEST_STATE_FINISH, "1": QUEST_STATE_FINISH, "2": QUEST_STATE_FINISH, "4": QUEST_STATE_FINISH, "5": QUEST_STATE_ACCEPT}, kills={str(MONSTER_BALRAM): 20, str(MONSTER_DEATH_SPIRIT): 20, str(MONSTER_SORAM): 20})
         )
         self.assertEqual(s["next_action"], "Q5_COMPLETE")
+        self.assertEqual(s["current_quest_label"], "Cấp 3 (B2: Trả Devin)")
 
         # Q6 Refuge Dark Elf
         s = summarize_quest_snapshot(_snap(cls_id=0, change_up=1, level=400, states={"0": QUEST_STATE_FINISH, "1": QUEST_STATE_FINISH, "2": QUEST_STATE_FINISH, "4": QUEST_STATE_FINISH, "5": QUEST_STATE_FINISH, "6": QUEST_STATE_ACCEPT}))
@@ -550,7 +575,9 @@ var r6 = recordQuestNoticeText("Death Spirit ( 5/20");
 var r7 = recordQuestNoticeText("DeathSpirit ( 8 / 20");
 var r8 = recordQuestNoticeText("Spirit ( 10/20");
 var r9 = recordQuestNoticeText("Soram (Trainee Soldier) ( 12/20");
-console.log(JSON.stringify({r1, r2, r3, r4, r5, r6, r7, r8, r9, kills: questNoticeKills, req: questNoticeReq}));
+var r10 = recordQuestNoticeText("[12/10] Death Spirit (Trainee Soldier) ( 15/20 )");
+var r11 = recordQuestNoticeText("[12/10] Soran (Trainee Soldier) ( 18/20 )");
+console.log(JSON.stringify({r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, kills: questNoticeKills, req: questNoticeReq}));
 """
         )
         proc = subprocess.run(["node", "-e", js_harness], capture_output=True, text=True, check=True)
@@ -564,6 +591,8 @@ console.log(JSON.stringify({r1, r2, r3, r4, r5, r6, r7, r8, r9, kills: questNoti
         self.assertTrue(out["r7"])
         self.assertTrue(out["r8"])
         self.assertTrue(out["r9"])
+        self.assertTrue(out["r10"])
+        self.assertTrue(out["r11"])
         self.assertEqual(out["kills"]["412"], 1)
         self.assertEqual(out["kills"]["409"], 14)
         self.assertEqual(out["kills"]["410"], 20)
@@ -594,6 +623,35 @@ class TestQuestTabQtHeadless(unittest.TestCase):
         self.assertIn("DK (Cấp 2)", tab.table.item(0, 3).text())
         self.assertIn("400", tab.table.item(0, 4).text())
         self.assertEqual(tab._rows[1]["btn_toggle"].text(), "⏹ Dừng")
+        self.assertEqual(tab.table.rowHeight(0), 34)
+
+        # Kiểm tra Quest 5 Barracks: sau khi xong Balram 20/20 phải hiển thị rõ Death Spirit & Soram, co giãn rowHeight=60 và có tooltip đầy đủ
+        sum_q5 = summarize_quest_snapshot(
+            _snap(
+                cls_id=1, change_up=1, level=400,
+                states={"0": QUEST_STATE_FINISH, "1": QUEST_STATE_FINISH, "2": QUEST_STATE_FINISH, "3": QUEST_STATE_FINISH, "4": QUEST_STATE_FINISH, "5": QUEST_STATE_ACCEPT},
+                kills={str(MONSTER_BALRAM): 20, str(MONSTER_DEATH_SPIRIT): 6, str(MONSTER_SORAM): 0},
+            )
+        )
+        tab.set_slot_quest_state(1, {"running": True, "status_text": "Đang hạ Death Spirit (78,90) · 6/20", "status_color": "#2dd4bf", "summary": sum_q5, "pid": 9999})
+        self.assertEqual(tab.table.item(0, 5).text(), "Cấp 3 (B2: Death Spirit)")
+        prog_cell = tab.table.item(0, 6).text()
+        self.assertIn("✓ Balram: 20/20", prog_cell)
+        self.assertIn("▶ Death Spirit: 6/20", prog_cell)
+        self.assertIn("• Soram: 0/20", prog_cell)
+        self.assertIn("Death Spirit: 6/20", tab.table.item(0, 6).toolTip())
+        self.assertIn("Soram: 0/20", tab.table.item(0, 6).toolTip())
+        self.assertEqual(tab.table.rowHeight(0), 60)
+
+        # Khi chuyển sang Quest 6 (Dark Elf, 1 dòng) -> chiều cao hàng tự thu gọn về 34px
+        sum_q6 = summarize_quest_snapshot(
+            _snap(
+                cls_id=1, change_up=1, level=400,
+                states={"0": QUEST_STATE_FINISH, "1": QUEST_STATE_FINISH, "2": QUEST_STATE_FINISH, "3": QUEST_STATE_FINISH, "4": QUEST_STATE_FINISH, "5": QUEST_STATE_FINISH, "6": QUEST_STATE_ACCEPT},
+            )
+        )
+        tab.set_slot_quest_state(1, {"running": True, "status_text": "Đang tìm & đánh Dark Elf (96,175)", "status_color": "#2dd4bf", "summary": sum_q6, "pid": 9999})
+        self.assertEqual(tab.table.rowHeight(0), 34)
 
         dlg = QuestSpotsDialogQt(tab.get_config())
         updated = dlg.get_updated_config()

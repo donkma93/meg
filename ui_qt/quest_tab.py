@@ -354,6 +354,7 @@ class QuestTabQt(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setWordWrap(True)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(34)
 
@@ -367,13 +368,13 @@ class QuestTabQt(QWidget):
         hdr.setSectionResizeMode(6, QHeaderView.Stretch)
         hdr.setSectionResizeMode(7, QHeaderView.Stretch)
         hdr.setSectionResizeMode(8, QHeaderView.Fixed)
-        self.table.setColumnWidth(0, 44)
-        self.table.setColumnWidth(1, 56)
-        self.table.setColumnWidth(2, 120)
-        self.table.setColumnWidth(3, 108)
-        self.table.setColumnWidth(4, 118)
-        self.table.setColumnWidth(5, 165)
-        self.table.setColumnWidth(8, 124)
+        self.table.setColumnWidth(0, 38)
+        self.table.setColumnWidth(1, 52)
+        self.table.setColumnWidth(2, 112)
+        self.table.setColumnWidth(3, 96)
+        self.table.setColumnWidth(4, 106)
+        self.table.setColumnWidth(5, 162)
+        self.table.setColumnWidth(8, 118)
         splitter.addWidget(self.table)
 
         # Log panel
@@ -627,9 +628,33 @@ class QuestTabQt(QWidget):
         meta["it_lv"].setText(lv_txt)
         meta["it_q"].setText(q_txt)
         meta["it_q"].setForeground(QBrush(QColor(q_color)))
+        meta["it_q"].setToolTip(q_txt)
         meta["it_prog"].setText(prog_txt)
+        next_act = str(summary.get("next_action") or "") if isinstance(summary, dict) else ""
+        if next_act in ("DONE", "Q5_COMPLETE"):
+            prog_color = "#22c55e"
+        elif next_act == "Q5_FARM_BARRACKS":
+            prog_color = "#38bdf8"
+        else:
+            prog_color = "#cbd5e1"
+        meta["it_prog"].setForeground(QBrush(QColor(prog_color)))
+        prog_tip = prog_txt
+        if isinstance(summary, dict) and summary.get("barracks_progress"):
+            tip_lines = ["Tiến độ Barracks (Cấp 3 — Bước 2):"]
+            for entry in summary["barracks_progress"]:
+                st_mark = "Đã xong ✓" if entry.get("done") else ("Đang tiêu diệt ▶" if entry.get("active") else "Chờ đánh •")
+                tip_lines.append(f"  - {entry.get('name', '?')}: {entry.get('kills', 0)}/{entry.get('req', 20)} ({st_mark})")
+            prog_tip = "\n".join(tip_lines)
+        meta["it_prog"].setToolTip(prog_tip)
         meta["it_status"].setText(status_text)
         meta["it_status"].setForeground(QBrush(QColor(status_color)))
+        meta["it_status"].setToolTip(status_text)
+
+        # Tự co giãn chiều cao hàng theo số dòng tiến độ (Barracks 3 quái = 3 dòng -> 60px để không bao giờ bị cắt)
+        n_lines = max(prog_txt.count("\n") + 1, status_text.count("\n") + 1)
+        row_h = 34 if n_lines <= 1 else (46 if n_lines == 2 else 60)
+        if self.table.rowHeight(meta["row"]) != row_h:
+            self.table.setRowHeight(meta["row"], row_h)
 
         btn = meta["btn_toggle"]
         if running:

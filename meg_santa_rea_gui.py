@@ -214,7 +214,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Eco Mode: Tiết kiệm RAM & Giới hạn FPS khi treo nhiều acc
     "eco_fps_enabled": True,
     "eco_fps_limit": 15,
-    "eco_ram_trim_enabled": True,
+    "eco_ram_trim_enabled": False,
     "eco_ram_trim_sec": 60,
 }
 
@@ -381,6 +381,59 @@ def decide_cycle_phase(
     if level < max(1, return_santa_level):
         return "lorencia_leveling"
     return "santa"
+
+
+def should_apply_eco_fps(
+    *,
+    eco_fps_enabled: bool,
+    transitioning: bool,
+    settled_farming: bool,
+) -> bool:
+    """Chỉ hạ Eco FPS khi đã vào map xong & ổn định tại bãi farm; nâng lại FPS gốc khi load map / vào Santa / chạy ra bãi."""
+    return bool(eco_fps_enabled and (not transitioning) and settled_farming)
+
+
+def should_auto_add_points(
+    *,
+    phase: str,
+    map_id: int,
+    auto_add_point: bool,
+    points: int,
+    min_add_points: int,
+    transitioning: bool,
+) -> bool:
+    """Chỉ cộng point khi không ở pha chuyển map/reset và không đứng trong Event Square (tránh nghẽn hàng đợi chat)."""
+    if not auto_add_point or transitioning:
+        return False
+    if phase == "need_reset" or map_id in EVENT_SQUARE_MAPS:
+        return False
+    return int(points) >= max(1, int(min_add_points))
+
+
+def pick_move_target_with_stall_offset(
+    dest_x: int,
+    dest_y: int,
+    stall_count: int,
+    tolerance: int = 2,
+) -> Tuple[int, int]:
+    """Chọn tọa độ đích; nếu bị kẹt ô do người/quái đứng đè thì xoay nhẹ ±1 ô trong sai số cho phép."""
+    bx = _clamp_coord(dest_x, 205)
+    by = _clamp_coord(dest_y, 25)
+    if stall_count <= 0 or tolerance <= 0:
+        return bx, by
+    offsets = (
+        (0, 0),
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (-1, 1),
+        (1, -1),
+        (-1, -1),
+    )
+    dx, dy = offsets[int(stall_count) % len(offsets)]
+    return _clamp_coord(bx + dx, bx), _clamp_coord(by + dy, by)
 
 
 def resolve_effective_reset_level(
@@ -989,6 +1042,7 @@ def load_offsets() -> Dict[str, Any]:
         "auto_move_helper": "0x4C8",
         "auto_move_dest": "0x4D0",
         "move_to": "0xC85840",
+        "start_auto_move": "0xC8C700",
         "stop_auto_move": "0xC857F0",
         "helper_start": "0x4705D0",
         "helper_stop": "0x469570",
@@ -998,6 +1052,8 @@ def load_offsets() -> Dict[str, Any]:
         "ui_chat_frame": "0x50",
         "npc_talk": "0x114C120",
         "npc_send_talk": "0x1151650",
+        "npc_close_talk": "0x114AE80",
+        "window_hide": "0x283A790",
         "mdialog_confirm_yes": "0x1C7E560",
         "button_press": "0x4762C00",
         "unity_event_invoke": "0x469C8B0",
@@ -1099,12 +1155,27 @@ try {
 } catch (eGVC) {}
 
 var moveToNative = new NativeFunction(base.add(off("move_to", "0xC85840")), "bool", ["pointer", "pointer", "float", "pointer", "bool", "bool", "pointer"]);
+var nativeStartAutoMove = null;
+try {
+    var samOff = off("start_auto_move", "0xC8C700");
+    if (samOff > 0) nativeStartAutoMove = new NativeFunction(base.add(samOff), "void", ["pointer", "pointer", "int", "bool", "pointer"]);
+} catch (eSAM0) {}
 var nativeStopAutoMove = new NativeFunction(base.add(off("stop_auto_move", "0xC857F0")), "void", ["pointer", "bool", "pointer"]);
 var nativeStartHelper = new NativeFunction(base.add(off("helper_start", "0x4705D0")), "void", ["pointer", "pointer"]);
 var nativeStopHelper = new NativeFunction(base.add(off("helper_stop", "0x469570")), "void", ["pointer", "pointer"]);
 var nativeHelperSendBf51 = new NativeFunction(base.add(off("helper_send_bf51", "0x471FB0")), "void", ["int", "pointer"]);
 var nativeNpcTalk = new NativeFunction(base.add(off("npc_talk", "0x114C120")), "void", ["pointer", "pointer", "pointer"]);
 var nativeNpcSendTalk = new NativeFunction(base.add(off("npc_send_talk", "0x1151650")), "void", ["pointer", "pointer"]);
+var nativeNpcCloseTalk = null;
+try {
+    var nctOff = off("npc_close_talk", "0x114AE80");
+    if (nctOff > 0) nativeNpcCloseTalk = new NativeFunction(base.add(nctOff), "void", ["pointer"]);
+} catch (eNCT0) {}
+var nativeWindowHide = null;
+try {
+    var whOff = off("window_hide", "0x283A790");
+    if (whOff > 0) nativeWindowHide = new NativeFunction(base.add(whOff), "void", ["pointer", "pointer"]);
+} catch (eWH0) {}
 var nativeStaticChatSend = new NativeFunction(base.add(off("static_chat_send", "0xFF2330")), "void", ["pointer", "pointer"]);
 var nativeChatFrameSend = new NativeFunction(base.add(off("chat_send", "0x13D5880")), "void", ["pointer", "pointer", "bool", "pointer"]);
 var nativeMDialogConfirmYes = new NativeFunction(base.add(off("mdialog_confirm_yes", "0x1C7E560")), "void", ["pointer", "pointer"]);
@@ -1145,6 +1216,63 @@ function isGsDisconnected(game) {
         }
     } catch (eGS) {}
     return false;
+}
+
+function readSceneTransitionState(game) {
+    var st = {
+        isLoadingScene: false,
+        isLoadingWorld: false,
+        isWorldReady: true,
+        mapServerMoving: false,
+        sceneWorldIndex: -1,
+        transitioning: false
+    };
+    if (!game || game.isNull()) return st;
+    try {
+        var sc = game.add(0x78).readPointer();
+        if (sc && !sc.isNull()) {
+            st.isLoadingScene = sc.add(0x38).readU8() !== 0;
+            st.isLoadingWorld = sc.add(0x39).readU8() !== 0;
+            st.isWorldReady = sc.add(0x3A).readU8() !== 0;
+            try { st.sceneWorldIndex = sc.add(0x40).readS32(); } catch (eSW) {}
+        }
+    } catch (eSC) {}
+    try {
+        var msm = game.add(0xC0).readPointer();
+        if (msm && !msm.isNull()) {
+            st.mapServerMoving = msm.add(0x20).readU8() !== 0;
+        }
+    } catch (eMSM) {}
+    // Khớp chuẩn SceneHandler.IsLoading (0xD0D7A0: IsLoadingScene || IsLoadingWorld) + MapServerMove._IsActive
+    st.transitioning = st.isLoadingScene || st.isLoadingWorld || st.mapServerMoving;
+    return st;
+}
+
+function getLiveRemoteWindow(game) {
+    if (!game || game.isNull()) return ptr(0);
+    try {
+        var wh = game.add(0x88).readPointer();
+        if (!wh || wh.isNull()) return ptr(0);
+        var rw = wh.add(0x28).readPointer();
+        if (!rw || rw.isNull()) return ptr(0);
+        // Khớp WindowHandler.NODBKKMBION (0x284CF60): Unity Object sống khi m_CachedPtr (+0x10) != 0
+        var cachedPtr = rw.add(0x10).readPointer();
+        if (!cachedPtr || cachedPtr.isNull()) return ptr(0);
+        return rw;
+    } catch (eRW) {}
+    return ptr(0);
+}
+
+function pruneTimeMap(mapObj, nowMs, maxAgeMs) {
+    try {
+        var keys = Object.keys(mapObj);
+        if (keys.length < 24) return;
+        for (var i = 0; i < keys.length; i++) {
+            if (nowMs - (mapObj[keys[i]] || 0) > maxAgeMs) {
+                delete mapObj[keys[i]];
+            }
+        }
+    } catch (ePM) {}
 }
 
 var coordBuf = Memory.alloc(64);
@@ -1495,6 +1623,8 @@ function snapshot() {
         var snowman = findSnowmanInViewport(game, player);
         var partyInfo = readPartyInfo(player);
         var starCount = countStarsInInventory(player);
+        var sceneSt = readSceneTransitionState(game);
+        var remoteWinOpen = !getLiveRemoteWindow(game).isNull();
         var dlgs = readOpenDialogs(game).map(function(d) {
             return { ptr: d.ptrStr, title: d.title, msg: d.msg };
         });
@@ -1532,6 +1662,13 @@ function snapshot() {
             helperActive: helperActive,
             autoMoveWorking: autoMoveWorking,
             disconnected: disconnected,
+            sceneLoading: sceneSt.isLoadingScene || sceneSt.isLoadingWorld,
+            mapServerMoving: sceneSt.mapServerMoving,
+            transitioning: sceneSt.transitioning,
+            worldReady: sceneSt.isWorldReady,
+            remoteWindowOpen: remoteWinOpen,
+            chatQueueLen: pendingChatQueue.length,
+            lastDialogConfirmAgeMs: lastSantaConfirmMs > 0 ? Math.max(0, Date.now() - lastSantaConfirmMs) : 999999,
             party: partyInfo,
             starCount: starCount,
             snowman: snowman,
@@ -1576,19 +1713,21 @@ function dispatchMoveOnPlayer(player, tx, ty, isAutoMove) {
     if (destC.isNull() && il2cpp_object_new !== null && !k.isNull()) {
         try {
             destC = il2cpp_object_new(k);
-            if (destC && !destC.isNull()) {
-                player.add(off("auto_move_dest", "0x4D0")).writePointer(destC);
-            }
         } catch (eAlloc) {}
     }
 
     if (!destC.isNull()) {
         destC.add(0x10).writeS32(parseInt(tx));
         destC.add(0x14).writeS32(parseInt(ty));
-        player.add(off("auto_move_dest", "0x4D0")).writePointer(destC);
-        player.add(off("auto_move_type", "0x4C4")).writeS32(isAutoMove ? 0 : -1);
-        player.add(off("auto_move_helper", "0x4C8")).writeU8(0);
-        player.add(off("auto_move_working", "0x4C0")).writeU8(0);
+        if (nativeStartAutoMove !== null) {
+            // Gọi StartAutoMove gốc (0xC8C700) để gán auto_move_dest (+0x4D0) kèm IL2CPP GC write barrier an toàn
+            nativeStartAutoMove(player, destC, isAutoMove ? 0 : -1, 0, ptr(0));
+        } else {
+            player.add(off("auto_move_dest", "0x4D0")).writePointer(destC);
+            player.add(off("auto_move_type", "0x4C4")).writeS32(isAutoMove ? 0 : -1);
+            player.add(off("auto_move_helper", "0x4C8")).writeU8(0);
+            player.add(off("auto_move_working", "0x4C0")).writeU8(0);
+        }
         moveToNative(player, destC, 0.0, ptr(0), 0, 1, ptr(0));
         return true;
     } else if (!k.isNull()) {
@@ -1604,9 +1743,10 @@ function dispatchMoveOnPlayer(player, tx, ty, isAutoMove) {
 
 function dispatchStopMove(player) {
     if (!player || player.isNull()) return false;
+    // Truyền stop=1 (true) trước khi xóa flag để StopAutoMove (0xC857F0) hủy auto_move đúng chuẩn
+    try { nativeStopAutoMove(player, 1, ptr(0)); } catch(e) {}
     try { player.add(off("auto_move_working", "0x4C0")).writeU8(0); } catch(e) {}
     try { player.add(off("auto_move_type", "0x4C4")).writeS32(-1); } catch(e) {}
-    try { nativeStopAutoMove(player, 0, ptr(0)); } catch(e) {}
     return true;
 }
 
@@ -1674,6 +1814,9 @@ var pendingStopMove = false;
 var pendingHelperAction = null; // null | "start" | "stop"
 var pendingSnowmanTalk = null;
 var pendingConfirmDialog = false;
+var autoConfirmSantaDialog = false;
+var lastSantaDialogScanMs = 0;
+var lastSantaConfirmMs = 0;
 var confirmedDialogTimes = {};
 var pendingPartyInviteName = null;
 var autoPartyAcceptEnabled = false;
@@ -1696,6 +1839,8 @@ function installMainThreadHook() {
             if (shuttingDown) return;
             try {
                 // Fast early-exit: bỏ qua ngay trên >98% frame rảnh để không cấp phát JS object thừa
+                var nowMs = Date.now();
+                var needSantaDlgScan = autoConfirmSantaDialog && ((nowMs - lastSantaDialogScanMs) >= 80);
                 var hasWork = (
                     pendingStopMove ||
                     pendingHelperAction !== null ||
@@ -1703,15 +1848,15 @@ function installMainThreadHook() {
                     pendingMoveTarget !== null ||
                     pendingSnowmanTalk !== null ||
                     pendingConfirmDialog ||
+                    needSantaDlgScan ||
                     pendingPartyInviteName !== null ||
                     pendingFpsRequest !== null ||
                     pendingGcCollect
                 );
-                var nowMs = Date.now();
                 var needPtScan = autoPartyAcceptEnabled && ((nowMs - lastPartyDialogScanMs) >= 500);
                 if (!hasWork && !needPtScan) return;
 
-                // 0) Eco Mode: FPS limit / restore & IL2CPP GC (không phụ thuộc player ptr)
+                // 0) Eco Mode: FPS limit / restore (luôn xử lý ngay kể cả khi đang tải map để Dynamic FPS nâng FPS load map nhanh)
                 if (pendingFpsRequest !== null) {
                     var fReq = pendingFpsRequest;
                     pendingFpsRequest = null;
@@ -1751,6 +1896,19 @@ function installMainThreadHook() {
                     }
                 }
 
+                var game = getGameInstance();
+                if (!game || game.isNull()) return;
+
+                // Bảo vệ chuyển Map / chuyển Sub-Server (SceneHandler.IsLoadingScene/IsLoadingWorld & MapServerMove._IsActive):
+                // TUYỆT ĐỐI không chạy GC, di chuyển, chat, nói chuyện NPC khi game đang load WorldMesh / khóa PacketQueue!
+                var sceneSt = readSceneTransitionState(game);
+                if (sceneSt.transitioning) {
+                    pendingMoveTarget = null;
+                    pendingSnowmanTalk = null;
+                    pendingStopMove = false;
+                    return;
+                }
+
                 if (pendingGcCollect) {
                     pendingGcCollect = false;
                     if (il2cpp_gc_collect) {
@@ -1758,15 +1916,13 @@ function installMainThreadHook() {
                     }
                 }
 
-                if (!needPtScan && !pendingStopMove && pendingHelperAction === null &&
+                if (!needPtScan && !needSantaDlgScan && !pendingStopMove && pendingHelperAction === null &&
                     pendingChatQueue.length === 0 && pendingMoveTarget === null &&
                     pendingSnowmanTalk === null &&
                     !pendingConfirmDialog && pendingPartyInviteName === null) {
                     return;
                 }
 
-                var game = getGameInstance();
-                if (!game || game.isNull()) return;
                 var player = game.add(0x208).readPointer();
 
                 // Nếu kết nối GameServer đang ngắt/timeout -> xóa hàng đợi mạng để không xả gói vào socket chết
@@ -1843,74 +1999,103 @@ function installMainThreadHook() {
 
                 // 5) Talk to Snowman (467) — CHỈ cho phép trong Event Square (Map 40/65) và có cooldown chống spam C3:30
                 if (pendingSnowmanTalk !== null) {
-                    var talkReq = pendingSnowmanTalk;
-                    pendingSnowmanTalk = null;
+                    var curMidTalk = -1;
                     try {
-                        var curMidTalk = -1;
+                        var wTalk = game.add(off("game_world", "0x200")).readPointer();
+                        if (wTalk && !wTalk.isNull()) curMidTalk = wTalk.add(off("world_scene_index", "0x20")).readS32();
+                    } catch (eWT) {}
+                    if (curMidTalk !== 40 && curMidTalk !== 65) {
+                        pendingSnowmanTalk = null;
+                    } else if ((curMidTalk === 40 || curMidTalk === 65) && (nowMs - lastNpcTalkMs >= NPC_TALK_COOLDOWN_MS)) {
+                        var talkReq = pendingSnowmanTalk;
+                        pendingSnowmanTalk = null;
                         try {
-                            var wTalk = game.add(off("game_world", "0x200")).readPointer();
-                            if (wTalk && !wTalk.isNull()) curMidTalk = wTalk.add(off("world_scene_index", "0x20")).readS32();
-                        } catch (eWT) {}
-                        if ((curMidTalk === 40 || curMidTalk === 65) && (nowMs - lastNpcTalkMs >= NPC_TALK_COOLDOWN_MS)) {
-                            var npcMgr = game.add(0x120).readPointer();
+                            // Nếu có RemoteWindow kẹt mở (khiến NpcManager.SendTalk im lặng bỏ qua C3:30) → đóng sạch trước!
+                            var rw = getLiveRemoteWindow(game);
+                            if (rw && !rw.isNull()) {
+                                if (nativeWindowHide) {
+                                    try { nativeWindowHide(rw, ptr(0)); } catch (eRW1) {}
+                                }
+                                if (nativeNpcCloseTalk) {
+                                    try { nativeNpcCloseTalk(ptr(0)); } catch (eRW2) {}
+                                }
+                            }
                             var sn = findSnowmanInViewport(game, player);
                             var targetPtr = sn ? ptr(sn.ptr) : (talkReq.ptr ? ptr(talkReq.ptr) : ptr(0));
                             if (targetPtr && !targetPtr.isNull()) {
                                 lastNpcTalkMs = nowMs;
                                 var okTalk = false;
-                                if (npcMgr && !npcMgr.isNull()) {
-                                    try { npcMgr.add(0x20).writeFloat(0.0); } catch (eT) {}
-                                    nativeNpcTalk(npcMgr, targetPtr, ptr(0));
-                                    var afterTalk = 0.0;
-                                    try { afterTalk = npcMgr.add(0x20).readFloat(); } catch (eAT) {}
-                                    okTalk = (afterTalk > 0.0);
-                                }
-                                if (!okTalk) {
+                                // Disassembly xác nhận NpcManager.Talk(467) nhảy thẳng vào NpcManager.SendTalk (C3:30);
+                                // gọi trực tiếp SendTalk tránh lỗi báo dương giả từ LastTalkTime.
+                                try {
                                     nativeNpcSendTalk(targetPtr, ptr(0));
                                     okTalk = true;
+                                } catch (eST1) {
+                                    var npcMgr = game.add(0x120).readPointer();
+                                    if (npcMgr && !npcMgr.isNull()) {
+                                        try { npcMgr.add(0x20).writeFloat(0.0); } catch (eT) {}
+                                        nativeNpcTalk(npcMgr, targetPtr, ptr(0));
+                                        okTalk = true;
+                                    }
                                 }
                                 send({ ev: "mt_talk", ok: okTalk, snowman: sn || { ptr: targetPtr.toString(), cls: SNOWMAN_CLS } });
                             } else {
                                 send({ ev: "mt_talk", ok: false, err: "snowman_not_found" });
                             }
+                        } catch (eTalk) {
+                            send({ ev: "mt_talk", ok: false, err: eTalk.toString() });
                         }
-                    } catch (eTalk) {
-                        send({ ev: "mt_talk", ok: false, err: eTalk.toString() });
                     }
                 }
 
-                // 6) Auto-confirm YES on MDialog (chặn hộp thoại leave/disconnect/guild/party)
-                if (pendingConfirmDialog) {
+                // 6) Auto-confirm YES on MDialog (tự quét mỗi 80ms khi ở EV 40/65 để bấm YES tức thì ngay frame hộp thoại hiện!)
+                if (pendingConfirmDialog || needSantaDlgScan) {
+                    var explicitConfirm = pendingConfirmDialog;
                     pendingConfirmDialog = false;
-                    var dlgs = readOpenDialogs(game);
-                    for (var di = 0; di < dlgs.length; di++) {
-                        var d = dlgs[di];
-                        var low = (d.title + " " + d.msg).toLowerCase();
-                        if (
-                            low.indexOf("leave") !== -1 ||
-                            low.indexOf("quit") !== -1 ||
-                            low.indexOf("sair") !== -1 ||
-                            low.indexOf("rời") !== -1 ||
-                            low.indexOf("thoát") !== -1 ||
-                            low.indexOf("thoat") !== -1 ||
-                            low.indexOf("kết nối") !== -1 ||
-                            low.indexOf("ket noi") !== -1 ||
-                            low.indexOf("connect") !== -1 ||
-                            low.indexOf("conex") !== -1 ||
-                            low.indexOf("guild") !== -1 ||
-                            low.indexOf("party") !== -1
-                        ) {
-                            continue;
-                        }
-                        if (confirmedDialogTimes[d.ptrStr] && (nowMs - confirmedDialogTimes[d.ptrStr] < 4000)) {
-                            continue;
-                        }
-                        confirmedDialogTimes[d.ptrStr] = nowMs;
-                        try {
-                            nativeMDialogConfirmYes(d.ptr, ptr(0));
-                            send({ ev: "mt_confirm_yes", ok: true, title: d.title, msg: d.msg });
-                        } catch (eDlg) {
-                            send({ ev: "mt_confirm_yes", ok: false, err: eDlg.toString() });
+                    if (needSantaDlgScan) lastSantaDialogScanMs = nowMs;
+                    var curMidDlg = -1;
+                    try {
+                        var wDlg = game.add(off("game_world", "0x200")).readPointer();
+                        if (wDlg && !wDlg.isNull()) curMidDlg = wDlg.add(off("world_scene_index", "0x20")).readS32();
+                    } catch (eWD) {}
+                    if (explicitConfirm || curMidDlg === 40 || curMidDlg === 65) {
+                        pruneTimeMap(confirmedDialogTimes, nowMs, 30000);
+                        var dlgs = readOpenDialogs(game);
+                        for (var di = 0; di < dlgs.length; di++) {
+                            var d = dlgs[di];
+                            var low = (d.title + " " + d.msg).toLowerCase();
+                            if (
+                                low.indexOf("leave") !== -1 ||
+                                low.indexOf("quit") !== -1 ||
+                                low.indexOf("sair") !== -1 ||
+                                low.indexOf("rời") !== -1 ||
+                                low.indexOf("thoát") !== -1 ||
+                                low.indexOf("thoat") !== -1 ||
+                                low.indexOf("kết nối") !== -1 ||
+                                low.indexOf("ket noi") !== -1 ||
+                                low.indexOf("connect") !== -1 ||
+                                low.indexOf("conex") !== -1 ||
+                                low.indexOf("guild") !== -1 ||
+                                low.indexOf("party") !== -1 ||
+                                low.indexOf("tổ đội") !== -1 ||
+                                low.indexOf("to doi") !== -1 ||
+                                low.indexOf("nhóm") !== -1 ||
+                                low.indexOf("grupo") !== -1
+                            ) {
+                                continue;
+                            }
+                            var dKey = d.ptrStr + "|" + d.title + "|" + d.msg;
+                            if (confirmedDialogTimes[dKey] && (nowMs - confirmedDialogTimes[dKey] < 1200)) {
+                                continue;
+                            }
+                            confirmedDialogTimes[dKey] = nowMs;
+                            lastSantaConfirmMs = nowMs;
+                            try {
+                                var okDlg = confirmMDialogYes(d.ptr);
+                                send({ ev: "mt_confirm_yes", ok: okDlg, title: d.title, msg: d.msg });
+                            } catch (eDlg) {
+                                send({ ev: "mt_confirm_yes", ok: false, err: eDlg.toString() });
+                            }
                         }
                     }
                 }
@@ -1944,6 +2129,7 @@ function installMainThreadHook() {
                 // 9) Auto Party: auto-confirm incoming Party invite MDialog (mỗi >= 500ms, không phụ thuộc FPS)
                 if (needPtScan) {
                     lastPartyDialogScanMs = nowMs;
+                    pruneTimeMap(confirmedPartyDialogTimes, nowMs, 60000);
                     try {
                         var pCur = readPartyInfo(player);
                         if (!pCur.inParty) {
@@ -2076,6 +2262,31 @@ rpc.exports = {
         }
         return true;
     },
+    queuePriorityChat: function(cmd) {
+        installMainThreadHook();
+        var s = String(cmd || "").trim();
+        if (!s) return false;
+        // Xóa các lệnh cộng point đang tồn đọng phía trước để lệnh warp (/m ...) & /reset luôn đi ngay lập tức
+        var kept = [];
+        for (var i = 0; i < pendingChatQueue.length; i++) {
+            var q = pendingChatQueue[i];
+            if (q === s) continue;
+            if (/^\/(f|a|v|e|c)\s+/i.test(q)) continue;
+            kept.push(q);
+        }
+        kept.unshift(s);
+        pendingChatQueue = kept.slice(0, 8);
+        return true;
+    },
+    clearChatQueue: function() {
+        pendingChatQueue = [];
+        return true;
+    },
+    setAutoConfirmSanta: function(enabled) {
+        installMainThreadHook();
+        autoConfirmSantaDialog = !!enabled;
+        return true;
+    },
     queueMove: function(x, y, autoMove) { installMainThreadHook(); pendingMoveTarget = { x: parseInt(x), y: parseInt(y), autoMove: !!autoMove }; return true; },
     queueStopMove: function() { installMainThreadHook(); pendingStopMove = true; return true; },
     queueHelper: function(startFlag) { installMainThreadHook(); pendingHelperAction = startFlag ? "start" : "stop"; return true; },
@@ -2126,6 +2337,7 @@ rpc.exports = {
     prepareShutdown: function() {
         shuttingDown = true;
         watchActive = false;
+        autoConfirmSantaDialog = false;
         autoPartyAcceptEnabled = false;
         pendingPartyInviteName = null;
         pendingFpsRequest = null;
@@ -2860,6 +3072,7 @@ class SnowmanManager(QObject):
                 for p, s in self._live_snapshots.items()
                 if p in active_pids
                 and not s.get("disconnected")
+                and not s.get("transitioning")
                 and (now - float(s.get("_ts", 0.0))) <= 6.0
             ]
             busy_leaders = {p for p, ts in self._last_leader_invite_ts.items() if now - ts < 2.5}
@@ -3109,19 +3322,52 @@ class SnowmanManager(QObject):
             last_helper_ts = 0.0
             last_ram_trim_ts = 0.0
             applied_eco_fps: Optional[int] = None
+            last_santa_confirm_watch: Optional[bool] = None
 
             last_santa_target: Optional[Tuple[int, int]] = None
             last_lor_target: Optional[Tuple[int, int]] = None
             last_pos: Tuple[int, int] = (-1, -1)
             last_pos_change_ts = time.time()
             last_level: Optional[int] = None
+            last_mid: Optional[int] = None
+            last_phase: Optional[str] = None
             post_reset_until = 0.0
 
             stand_idx = 0
+            santa_stall_cnt = 0
+            lor_stall_cnt = 0
             leave_santa_attempts = 0
+            reset_attempts = 0
+            stopped_for_snowman = False
             santa_arrived = False
             lor_arrived = False
             announced_santa_entry = False
+
+            def _sync_dynamic_fps(want_eco: bool, fps_lim: int) -> None:
+                nonlocal applied_eco_fps
+                if want_eco:
+                    if applied_eco_fps != fps_lim:
+                        try:
+                            sc.exports_sync.queue_set_eco_fps(fps_lim)
+                            applied_eco_fps = fps_lim
+                        except Exception:
+                            pass
+                elif applied_eco_fps is not None:
+                    try:
+                        sc.exports_sync.queue_restore_fps()
+                    except Exception:
+                        pass
+                    applied_eco_fps = None
+
+            def _sync_santa_confirm_watch(want_watch: bool) -> None:
+                nonlocal last_santa_confirm_watch
+                if last_santa_confirm_watch == want_watch:
+                    return
+                try:
+                    sc.exports_sync.set_auto_confirm_santa(bool(want_watch))
+                    last_santa_confirm_watch = bool(want_watch)
+                except Exception:
+                    pass
 
             while not stop_ev.is_set():
                 snap = sc.exports_sync.snapshot()
@@ -3195,20 +3441,6 @@ class SnowmanManager(QObject):
                 eco_ram_trim_enabled = bool(opts.get("eco_ram_trim_enabled", True))
                 eco_ram_trim_sec = max(15, int(opts.get("eco_ram_trim_sec", 60)))
 
-                if eco_fps_enabled:
-                    if applied_eco_fps != eco_fps_limit:
-                        try:
-                            sc.exports_sync.queue_set_eco_fps(eco_fps_limit)
-                            applied_eco_fps = eco_fps_limit
-                        except Exception:
-                            pass
-                elif applied_eco_fps is not None:
-                    try:
-                        sc.exports_sync.queue_restore_fps()
-                    except Exception:
-                        pass
-                    applied_eco_fps = None
-
                 mid = int(snap.get("mapId", -1))
                 px = int(snap.get("x", -1))
                 py = int(snap.get("y", -1))
@@ -3219,6 +3451,8 @@ class SnowmanManager(QObject):
                 tbl_req_lv = int(snap.get("nextResetReqLevel", 0))
                 helper_active = bool(snap.get("helperActive", False))
                 am_working = bool(snap.get("autoMoveWorking", False))
+                transitioning = bool(snap.get("transitioning", False))
+                last_dlg_confirm_age_ms = int(snap.get("lastDialogConfirmAgeMs", 999999) or 999999)
                 snowman = snap.get("snowman")
                 dialogs = snap.get("dialogs") or []
 
@@ -3230,28 +3464,46 @@ class SnowmanManager(QObject):
                 )
 
                 now = time.time()
-                if eco_ram_trim_enabled and (now - last_ram_trim_ts >= eco_ram_trim_sec):
-                    last_ram_trim_ts = now
-                    try:
-                        sc.exports_sync.queue_gc_collect()
-                    except Exception:
-                        pass
-                    trim_process_working_set(pid)
-                    self.ram_trimmed.emit()
+
+                # Khi đổi map: xóa bộ đếm chạy/kẹt cũ để lệnh di chuyển đầu tiên trên map mới đi NGAY LẬP TỨC!
+                if last_mid is not None and mid != last_mid:
+                    last_santa_walk_ts = 0.0
+                    last_lor_walk_ts = 0.0
+                    last_walk_ts = 0.0
+                    last_talk_ts = 0.0
+                    santa_stall_cnt = 0
+                    lor_stall_cnt = 0
+                    stand_idx = 0
+                    attempt = 0
+                    reset_attempts = 0
+                    stopped_for_snowman = False
+                    last_pos = (-1, -1)
+                    last_pos_change_ts = now
+                last_mid = mid
 
                 if (px, py) != last_pos:
                     last_pos = (px, py)
                     last_pos_change_ts = now
 
                 if snap.get("disconnected"):
+                    _sync_santa_confirm_watch(False)
                     self.account_state_changed.emit(pid, "Mất kết nối — chờ game tự kết nối lại...", "danger")
                     if stop_ev.wait(1.5):
                         break
                     continue
 
-                if level <= 0 or mid < 0:
-                    self.account_state_changed.emit(pid, "Đang tải bản đồ / nhân vật...", "warn")
-                    if stop_ev.wait(0.6):
+                # Bảo vệ chuyển Map / chuyển Sub-Server (SceneHandler.IsLoadingScene/IsLoadingWorld / MapServerMove):
+                # Nâng lại FPS gốc để Unity load WorldMesh nhanh & tuyệt đối không bắn gói Move/Chat/GC lúc đang load map!
+                if transitioning or level <= 0 or mid < 0:
+                    _sync_dynamic_fps(False, eco_fps_limit)
+                    _sync_santa_confirm_watch(False)
+                    st_msg = (
+                        "Đang chuyển Sub-Server (MapServerMove)..."
+                        if snap.get("mapServerMoving")
+                        else "Đang tải bản đồ / nhân vật (chờ ổn định)..."
+                    )
+                    self.account_state_changed.emit(pid, st_msg, "warn")
+                    if stop_ev.wait(0.35):
                         break
                     continue
 
@@ -3262,19 +3514,14 @@ class SnowmanManager(QObject):
                         f"[{player_label}] 🎉 Xác nhận Reset thành công! ({rs_str}, Lv {level}, Point dư: {points}). Bắt đầu cộng point & cày lên Lv {return_santa_lv}!",
                         "ok",
                     )
-                    post_reset_until = now + 1.8
+                    post_reset_until = now + 1.2
                     leave_santa_attempts = 0
+                    reset_attempts = 0
                     santa_arrived = False
                     lor_arrived = False
+                    lor_stall_cnt = 0
+                    santa_stall_cnt = 0
                     announced_santa_entry = False
-                    if eco_ram_trim_enabled:
-                        last_ram_trim_ts = now
-                        try:
-                            sc.exports_sync.queue_gc_collect()
-                        except Exception:
-                            pass
-                        trim_process_working_set(pid)
-                        self.ram_trimmed.emit()
                 last_level = level
 
                 phase = decide_cycle_phase(
@@ -3284,9 +3531,55 @@ class SnowmanManager(QObject):
                     return_santa_level=return_santa_lv,
                 )
 
+                if last_phase is not None and phase != last_phase:
+                    last_pos_change_ts = now
+                    santa_stall_cnt = 0
+                    lor_stall_cnt = 0
+                    stopped_for_snowman = False
+                last_phase = phase
+
+                # Dynamic Eco FPS: chỉ giảm FPS khi đã ổn định tại bãi farm (tránh làm chậm load map / đi bộ / vào Santa 4x!)
+                settled_farming = (
+                    (phase == "santa" and mid == SANTA_TOWN_MAP and santa_arrived and (helper_active or not auto_helper_in_santa))
+                    or (phase == "lorencia_leveling" and mid == LORENCIA_MAP and lor_arrived and helper_active)
+                )
+                _sync_dynamic_fps(
+                    should_apply_eco_fps(
+                        eco_fps_enabled=eco_fps_enabled,
+                        transitioning=transitioning,
+                        settled_farming=settled_farming,
+                    ),
+                    eco_fps_limit,
+                )
+
+                # Chỉ dọn RAM (GC + WorkingSet) khi ĐÃ ỔN ĐỊNH TẠI BÃI FARM (tuyệt đối không dọn lúc vừa reset hoặc đang chuyển map)
+                if eco_ram_trim_enabled and settled_farming and (now - last_ram_trim_ts >= eco_ram_trim_sec):
+                    last_ram_trim_ts = now
+                    try:
+                        sc.exports_sync.queue_gc_collect()
+                    except Exception:
+                        pass
+                    trim_process_working_set(pid)
+                    self.ram_trimmed.emit()
+
+                # Bật tự bấm YES trên MainThread (80ms) khi đang ở Event Square vào Santa
+                _sync_santa_confirm_watch(
+                    bool(auto_confirm_yes and phase == "santa" and mid in EVENT_SQUARE_MAPS)
+                )
+
                 # ── TỰ ĐỘNG CỘNG POINT (/f /a /v /e /c) KHI CÓ ĐIỂM DƯ ────────
-                # Không cộng point khi đang ở pha rời map để Reset (tránh dồn gói chat với /m lorencia)
-                if phase != "need_reset" and auto_add_point and points >= min_add_points and (now - last_add_pt_ts >= 6.0):
+                # Chỉ cộng tại bãi farm (Map 0 lúc cày Lv / Map 62 Santa); không spam trong EV hoặc lúc sắp Reset
+                if (
+                    should_auto_add_points(
+                        phase=phase,
+                        map_id=mid,
+                        auto_add_point=auto_add_point,
+                        points=points,
+                        min_add_points=min_add_points,
+                        transitioning=transitioning,
+                    )
+                    and (now - last_add_pt_ts >= 6.0)
+                ):
                     cls_label, alloc = compute_stat_allocation(points, class_id, stat_mode, stat_ratio)
                     cmds = build_stat_chat_commands(alloc)
                     if cmds:
@@ -3317,13 +3610,13 @@ class SnowmanManager(QObject):
                             f"[AutoRS Lv {level}/{eff_reset_lv}] Đang tắt MuHelper để về Lorencia...",
                             "warn",
                         )
-                        if stop_ev.wait(0.6):
+                        if stop_ev.wait(0.45):
                             break
                         continue
 
                     if mid != LORENCIA_MAP:
-                        # Chỉ dùng lệnh /m lorencia hợp lệ với giãn cách an toàn >= 5.0s (tuyệt đối không bắn gói C1:D0:0A)
-                        move_lor_interval = 7.0 if leave_santa_attempts >= 3 else 5.0
+                        # Chỉ dùng lệnh /m lorencia hợp lệ ưu tiên đầu hàng đợi (xóa stat chat tồn đọng, không bắn C1:D0:0A)
+                        move_lor_interval = 6.0 if leave_santa_attempts >= 3 else 4.0
                         if now - last_move_lor_ts >= move_lor_interval:
                             last_move_lor_ts = now
                             sc.exports_sync.queue_stop_move()
@@ -3333,32 +3626,45 @@ class SnowmanManager(QObject):
                                 f"[{player_label}] [AutoRS Lv {level}/{eff_reset_lv}] Đang ở Map {mid} → gửi /m lorencia để Reset",
                                 "info",
                             )
-                            sc.exports_sync.queue_chat("/m lorencia")
+                            sc.exports_sync.queue_priority_chat("/m lorencia")
                         self.account_state_changed.emit(
                             pid,
                             f"[AutoRS Lv {level}/{eff_reset_lv}] Đang về Lorencia (/m lorencia)...",
                             "warn",
                         )
-                        if stop_ev.wait(0.8):
+                        if stop_ev.wait(0.55):
                             break
                         continue
 
-                    # Đã ở Lorencia (Map 0) → gửi /reset
+                    # Đã ở Lorencia (Map 0) → xác nhận popup nếu có & gửi /reset ưu tiên đầu hàng đợi
                     leave_santa_attempts = 0
-                    if now - last_reset_cmd_ts >= 5.0:
+                    if auto_confirm_yes and dialogs:
+                        for d in dialogs:
+                            low = f"{d.get('title','')} {d.get('msg','')}".lower()
+                            if "reset" in low and not any(b in low for b in ("disconnect", "connect", "kết nối", "party", "guild")):
+                                sc.exports_sync.queue_confirm_dialog()
+                                break
+                    if now - last_reset_cmd_ts >= 3.8:
                         last_reset_cmd_ts = now
+                        reset_attempts += 1
                         sc.exports_sync.queue_stop_move()
-                        sc.exports_sync.queue_chat("/reset")
-                        self._emit_log(
-                            f"[{player_label}] ⚡ Đã ở Lorencia (Lv {level}/{eff_reset_lv}) → gửi /reset!",
-                            "ok",
-                        )
+                        sc.exports_sync.queue_priority_chat("/reset")
+                        if reset_attempts >= 3:
+                            self._emit_log(
+                                f"[{player_label}] ⚠ Đã gửi /reset lần {reset_attempts} tại Lorencia nhưng Lv vẫn {level}/{eff_reset_lv} (kiểm tra mốc RS thật / Zen / cooldown)!",
+                                "warn",
+                            )
+                        else:
+                            self._emit_log(
+                                f"[{player_label}] ⚡ Đã ở Lorencia (Lv {level}/{eff_reset_lv}) → gửi /reset (lần {reset_attempts})!",
+                                "ok",
+                            )
                     self.account_state_changed.emit(
                         pid,
-                        f"[AutoRS] Đã gửi /reset tại Lorencia (Lv {level}/{eff_reset_lv})...",
-                        "ok",
+                        f"[AutoRS] Đã gửi /reset tại Lorencia (Lv {level}/{eff_reset_lv} • lần {reset_attempts})...",
+                        "warn" if reset_attempts >= 3 else "ok",
                     )
-                    if stop_ev.wait(0.8):
+                    if stop_ev.wait(0.55):
                         break
                     continue
 
@@ -3369,6 +3675,7 @@ class SnowmanManager(QObject):
                     santa_arrived = False
                     announced_santa_entry = False
                     leave_santa_attempts = 0
+                    reset_attempts = 0
 
                     if now < post_reset_until:
                         self.account_state_changed.emit(
@@ -3376,7 +3683,7 @@ class SnowmanManager(QObject):
                             f"[Lorencia] Chờ ổn định sau Reset & cộng point (Lv {level}/{return_santa_lv})...",
                             "info",
                         )
-                        if stop_ev.wait(0.45):
+                        if stop_ev.wait(0.35):
                             break
                         continue
 
@@ -3386,12 +3693,12 @@ class SnowmanManager(QObject):
                                 last_helper_ts = now
                                 sc.exports_sync.queue_helper(False)
                                 sc.exports_sync.queue_stop_move()
-                            if stop_ev.wait(0.6):
+                            if stop_ev.wait(0.45):
                                 break
                             continue
-                        if now - last_move_lor_ts >= 5.0:
+                        if now - last_move_lor_ts >= 4.0:
                             last_move_lor_ts = now
-                            sc.exports_sync.queue_chat("/m lorencia")
+                            sc.exports_sync.queue_priority_chat("/m lorencia")
                             self._emit_log(
                                 f"[{player_label}] [Cày Lv {level}/{return_santa_lv}] Về Lorencia (/m lorencia)...",
                                 "info",
@@ -3401,7 +3708,7 @@ class SnowmanManager(QObject):
                             f"[Cày Lv {level}/{return_santa_lv}] Đang về Lorencia...",
                             "info",
                         )
-                        if stop_ev.wait(0.7):
+                        if stop_ev.wait(0.55):
                             break
                         continue
 
@@ -3409,6 +3716,7 @@ class SnowmanManager(QObject):
                     lor_leash = max(lor_tol + 10, 14) if (lor_arrived and helper_active) else max(2, lor_tol)
 
                     if dist_lor <= lor_leash:
+                        lor_stall_cnt = 0
                         if not lor_arrived:
                             lor_arrived = True
                             last_lor_target = (lor_x, lor_y)
@@ -3417,7 +3725,7 @@ class SnowmanManager(QObject):
                                 f"[{player_label}] [Lorencia] Đã tới bãi ({lor_x},{lor_y}) [hiện ({px},{py})]. Bật MuHelper cày lên Lv {return_santa_lv}!",
                                 "ok",
                             )
-                            if stop_ev.wait(0.35):
+                            if stop_ev.wait(0.15):
                                 break
                         if not helper_active and (now - last_helper_ts >= 2.0):
                             last_helper_ts = now
@@ -3427,29 +3735,37 @@ class SnowmanManager(QObject):
                             f"[Lorencia] Cày Lv {level}/{return_santa_lv} tại ({px},{py}) • Helper {'BẬT' if helper_active else 'đang bật'}",
                             "ok",
                         )
+                        if stop_ev.wait(0.55):
+                            break
+                        continue
                     else:
                         lor_arrived = False
                         if helper_active:
                             if now - last_helper_ts >= 2.0:
                                 last_helper_ts = now
                                 sc.exports_sync.queue_helper(False)
-                            if stop_ev.wait(0.55):
+                            if stop_ev.wait(0.45):
                                 break
                             continue
                         target_changed = (last_lor_target != (lor_x, lor_y))
-                        stalled = (now - last_pos_change_ts >= 2.4)
+                        stalled = (now - last_pos_change_ts >= 1.8)
                         need_dispatch = (
                             target_changed
                             or last_lor_walk_ts == 0.0
-                            or (not am_working and (now - last_lor_walk_ts >= 1.5))
-                            or (stalled and (now - last_lor_walk_ts >= 2.5))
+                            or (not am_working and (now - last_lor_walk_ts >= 1.1))
+                            or (stalled and (now - last_lor_walk_ts >= 1.9))
                         )
                         if need_dispatch:
+                            if stalled and last_lor_walk_ts > 0.0:
+                                lor_stall_cnt += 1
+                            elif target_changed:
+                                lor_stall_cnt = 0
+                            mv_lx, mv_ly = pick_move_target_with_stall_offset(lor_x, lor_y, lor_stall_cnt, lor_tol)
                             last_lor_walk_ts = now
                             last_lor_target = (lor_x, lor_y)
-                            sc.exports_sync.queue_move(lor_x, lor_y, True)
+                            sc.exports_sync.queue_move(mv_lx, mv_ly, True)
                             self._emit_log(
-                                f"[{player_label}] [Lorencia Lv {level}/{return_santa_lv}] Chạy ra bãi ({lor_x},{lor_y}) [cách {dist_lor:.1f} ô]",
+                                f"[{player_label}] [Lorencia Lv {level}/{return_santa_lv}] Chạy ra bãi ({mv_lx},{mv_ly}) [cách {dist_lor:.1f} ô]",
                                 "info",
                             )
                         self.account_state_changed.emit(
@@ -3458,7 +3774,7 @@ class SnowmanManager(QObject):
                             "info",
                         )
 
-                    if stop_ev.wait(0.55):
+                    if stop_ev.wait(0.35):
                         break
                     continue
 
@@ -3467,17 +3783,21 @@ class SnowmanManager(QObject):
                 # ================================================================
                 lor_arrived = False
                 leave_santa_attempts = 0
+                reset_attempts = 0
 
                 # ── PHASE 3B: ĐÃ Ở TRONG MAP 62 (SANTA TOWN) ─────────────────
                 if mid == SANTA_TOWN_MAP:
+                    stopped_for_snowman = False
                     if not announced_santa_entry:
                         announced_santa_entry = True
                         santa_arrived = False
+                        santa_stall_cnt = 0
                         last_santa_walk_ts = 0.0
                         last_santa_target = None
                         self._emit_log(f"[{player_label}] Đã vào Santa Town (Map 62) tại ({px},{py})!", "ok")
 
                     if not enable_santa_dest:
+                        santa_arrived = True
                         if auto_helper_in_santa and not helper_active and (now - last_helper_ts >= 2.0):
                             last_helper_ts = now
                             sc.exports_sync.queue_helper(True)
@@ -3489,7 +3809,7 @@ class SnowmanManager(QObject):
                             f"[Map 62] Farm Lv {level}/{eff_reset_lv} • Helper {'BẬT' if helper_active else 'TẮT'}",
                             "ok",
                         )
-                        if stop_ev.wait(0.7):
+                        if stop_ev.wait(0.65):
                             break
                         continue
 
@@ -3498,15 +3818,16 @@ class SnowmanManager(QObject):
                     active_leash = max(tol, 5) if (santa_arrived and auto_helper_in_santa and helper_active) else tol
 
                     if dist_dest <= active_leash:
+                        santa_stall_cnt = 0
                         if not santa_arrived:
                             santa_arrived = True
                             last_santa_target = (dest_x, dest_y)
                             sc.exports_sync.queue_stop_move()
                             self._emit_log(
-                                f"[{player_label}] [Map 62] Đã tới điểm đến ({dest_x},{dest_y}) [hiện ({px},{py})].",
+                                f"[{player_label}] [Map 62] Đã tới bãi ({dest_x},{dest_y}) [hiện ({px},{py})].",
                                 "ok",
                             )
-                            if stop_ev.wait(0.35):
+                            if stop_ev.wait(0.15):
                                 break
 
                         if auto_helper_in_santa and not helper_active and (now - last_helper_ts >= 2.0):
@@ -3532,6 +3853,9 @@ class SnowmanManager(QObject):
                             f"[Map 62] {rs_txt} • Giữ ({dest_x},{dest_y}) • {h_txt}",
                             "ok",
                         )
+                        if stop_ev.wait(0.65):
+                            break
+                        continue
                     else:
                         santa_arrived = False
                         if helper_active:
@@ -3543,32 +3867,37 @@ class SnowmanManager(QObject):
                                 f"[Map 62] Đang tắt Helper để kéo về ({dest_x},{dest_y})...",
                                 "info",
                             )
-                            if stop_ev.wait(0.6):
+                            if stop_ev.wait(0.45):
                                 break
                             continue
                         target_changed = (last_santa_target != (dest_x, dest_y))
-                        stalled = (now - last_pos_change_ts >= 2.4)
+                        stalled = (now - last_pos_change_ts >= 1.8)
                         need_dispatch = (
                             target_changed
                             or last_santa_walk_ts == 0.0
-                            or (not am_working and (now - last_santa_walk_ts >= 1.5))
-                            or (stalled and (now - last_santa_walk_ts >= 2.5))
+                            or (not am_working and (now - last_santa_walk_ts >= 1.1))
+                            or (stalled and (now - last_santa_walk_ts >= 1.9))
                         )
                         if need_dispatch:
+                            if stalled and last_santa_walk_ts > 0.0:
+                                santa_stall_cnt += 1
+                            elif target_changed:
+                                santa_stall_cnt = 0
+                            mv_sx, mv_sy = pick_move_target_with_stall_offset(dest_x, dest_y, santa_stall_cnt, tol)
                             last_santa_walk_ts = now
                             last_santa_target = (dest_x, dest_y)
-                            sc.exports_sync.queue_move(dest_x, dest_y, True)
+                            sc.exports_sync.queue_move(mv_sx, mv_sy, True)
                             self._emit_log(
-                                f"[{player_label}] [Map 62] Fix tọa độ → ({dest_x},{dest_y}) [hiện ({px},{py}), cách {dist_dest:.1f} ô]",
+                                f"[{player_label}] [Map 62] Ra bãi → ({mv_sx},{mv_sy}) [hiện ({px},{py}), cách {dist_dest:.1f} ô]",
                                 "info",
                             )
                         self.account_state_changed.emit(
                             pid,
-                            f"[Map 62] Đang di chuyển tới ({dest_x},{dest_y}) • cách {dist_dest:.1f} ô",
+                            f"[Map 62] Đang chạy ra bãi ({dest_x},{dest_y}) • cách {dist_dest:.1f} ô",
                             "info",
                         )
 
-                    if stop_ev.wait(0.6):
+                    if stop_ev.wait(0.35):
                         break
                     continue
 
@@ -3583,11 +3912,12 @@ class SnowmanManager(QObject):
                         sc.exports_sync.queue_helper(False)
                         sc.exports_sync.queue_stop_move()
                     self.account_state_changed.emit(pid, "Đang tắt MuHelper để về Event Square...", "info")
-                    if stop_ev.wait(0.6):
+                    if stop_ev.wait(0.45):
                         break
                     continue
 
-                # ── PHASE 3A: TỰ BẤM YES POPUP NẾU CÓ ────────────────────────
+                # ── PHASE 3A: KIỂM TRA POPUP ĐANG MỞ (TRÁNH SPAM C3:30 KHI ĐANG CHỜ YES/TELEPORT) ──
+                has_confirmable_dialog = False
                 if auto_confirm_yes and dialogs:
                     for d in dialogs:
                         low = f"{d.get('title','')} {d.get('msg','')}".lower()
@@ -3606,21 +3936,27 @@ class SnowmanManager(QObject):
                                 "conex",
                                 "guild",
                                 "party",
+                                "tổ đội",
+                                "to doi",
+                                "nhóm",
+                                "grupo",
                             )
                         ):
-                            self.account_state_changed.emit(pid, "Đang xác nhận hộp thoại YES...", "info")
+                            has_confirmable_dialog = True
+                            self.account_state_changed.emit(pid, "Đang xác nhận hộp thoại YES vào Santa...", "info")
                             sc.exports_sync.queue_confirm_dialog()
                             break
 
                 # ── PHASE 3A1: VỀ ĐÚNG EVENT SQUARE CỦA PARTY (MAP 40 / 65) ──
                 need_ev_warp = (mid != ev_target_map) if auto_move_ev else (mid not in EVENT_SQUARE_MAPS)
                 if need_ev_warp:
+                    stopped_for_snowman = False
                     if not auto_move_ev:
                         self.account_state_changed.emit(pid, f"Đang ở Map {mid} — hãy về Event Square!", "warn")
                         if stop_ev.wait(1.0):
                             break
                         continue
-                    if now - last_move_ev_ts >= 5.0:
+                    if now - last_move_ev_ts >= 4.0:
                         last_move_ev_ts = now
                         sc.exports_sync.queue_stop_move()
                         ev_label = (
@@ -3633,29 +3969,38 @@ class SnowmanManager(QObject):
                             f"[{player_label}] Đủ Lv {level} (Map {mid}) → gửi {ev_cmd} về {ev_label}",
                             "info",
                         )
-                        sc.exports_sync.queue_chat(ev_cmd)
-                    if stop_ev.wait(0.8):
+                        sc.exports_sync.queue_priority_chat(ev_cmd)
+                    if stop_ev.wait(0.55):
                         break
                     continue
 
-                # ── PHASE 3A2: ĐI LẠI GẦN SNOWMAN (467) TẠI (225, 25) ────────
+                # Nếu đang có popup YES mở hoặc vừa bấm YES (< 1.5s) → chờ server dịch chuyển sang Map 62, không spam thêm C3:30!
+                if has_confirmable_dialog or last_dlg_confirm_age_ms < 1500:
+                    self.account_state_changed.emit(pid, "Đã bấm YES — đang chờ vào Santa Town (Map 62)...", "ok")
+                    if stop_ev.wait(0.2):
+                        break
+                    continue
+
+                # ── PHASE 3A2: ĐI SÁT SNOWMAN (467) TẠI (225, 25) & DỪNG HẲN TRƯỚC KHI TALK ────────
                 tx = int(snowman["x"]) if snowman else SNOWMAN_DEFAULT_X
                 ty = int(snowman["y"]) if snowman else SNOWMAN_DEFAULT_Y
                 dist = math.hypot(px - tx, py - ty) if (px >= 0 and py >= 0) else 999.0
 
-                if not snowman or dist > 3.8:
+                if not snowman or dist > 2.9:
+                    stopped_for_snowman = False
                     stand_candidates = [
-                        (tx, max(1, ty - 2)),
+                        (tx, max(1, ty - 1)),
                         (min(254, tx + 1), max(1, ty - 1)),
                         (max(1, tx - 1), max(1, ty - 1)),
+                        (tx, max(1, ty - 2)),
                         (min(254, tx + 1), ty),
                         (max(1, tx - 1), ty),
                     ]
-                    stalled = (now - last_pos_change_ts >= 2.2)
+                    stalled = (now - last_pos_change_ts >= 1.6)
                     need_walk = (
                         last_walk_ts == 0.0
-                        or (not am_working and (now - last_walk_ts >= 1.5))
-                        or (stalled and (now - last_walk_ts >= 2.2))
+                        or (not am_working and (now - last_walk_ts >= 1.0))
+                        or (stalled and (now - last_walk_ts >= 1.6))
                     )
                     if need_walk:
                         if stalled and last_walk_ts > 0.0:
@@ -3664,30 +4009,35 @@ class SnowmanManager(QObject):
                         last_walk_ts = now
                         sc.exports_sync.queue_move(stand_x, stand_y, True)
                         self._emit_log(
-                            f"[{player_label}] Di chuyển tới Snowman ({stand_x},{stand_y}) [hiện ({px},{py}), cách {dist:.1f} ô]",
+                            f"[{player_label}] Di chuyển sát Snowman ({stand_x},{stand_y}) [hiện ({px},{py}), cách {dist:.1f} ô]",
                             "info",
                         )
                     self.account_state_changed.emit(pid, f"Đang đi tới Snowman ({tx},{ty}) • cách {dist:.1f} ô", "info")
-                    if stop_ev.wait(0.45):
+                    if stop_ev.wait(0.28):
                         break
                     continue
 
-                # ── PHASE 3A3: GỌI NpcManager.Talk + C3:30 VÀO SNOWMAN (467) ─
-                if (now - last_talk_ts) * 1000.0 >= retry_ms:
+                # Đã áp sát Snowman (<= 2.9 ô): dừng hẳn di chuyển & chờ 150ms đồng bộ tọa độ server để C3:30 ăn ngay phát đầu!
+                if am_working or not stopped_for_snowman:
+                    stopped_for_snowman = True
+                    sc.exports_sync.queue_stop_move()
+                    if stop_ev.wait(0.15):
+                        break
+                    continue
+
+                # ── PHASE 3A3: GỬI C3:30 TRỰC TIẾP SNOWMAN (467) (ĐỒNG BỘ COOLDOWN >= 1250ms) ─
+                effective_talk_ms = max(retry_ms, 1250)
+                if (now - last_talk_ts) * 1000.0 >= effective_talk_ms:
                     last_talk_ts = now
                     attempt += 1
                     self.account_state_changed.emit(pid, f"Đang gọi Snowman (467) C3:30 • lần {attempt}", "info")
                     self._emit_log(
-                        f"[{player_label}] Gọi Snowman (cls=467, key={snowman.get('key')}, pos=({tx},{ty})) [lần {attempt}]",
+                        f"[{player_label}] Gọi Snowman (cls=467, key={snowman.get('key')}, pos=({tx},{ty}), cách {dist:.1f} ô) [lần {attempt}]",
                         "info",
                     )
                     sc.exports_sync.queue_talk_snowman(str(snowman.get("ptr", "")))
-                    if auto_confirm_yes:
-                        if stop_ev.wait(0.35):
-                            break
-                        sc.exports_sync.queue_confirm_dialog()
 
-                if stop_ev.wait(0.25):
+                if stop_ev.wait(0.18):
                     break
 
         except Exception as e:
@@ -3695,6 +4045,10 @@ class SnowmanManager(QObject):
                 self.account_state_changed.emit(pid, f"Lỗi: {e}", "danger")
                 self._emit_log(f"[{player_label}] Lỗi worker: {e}", "danger")
         finally:
+            try:
+                sc.exports_sync.set_auto_confirm_santa(False)
+            except Exception:
+                pass
             if applied_eco_fps is not None:
                 try:
                     sc.exports_sync.queue_restore_fps()
@@ -4615,11 +4969,21 @@ class SnowmanSantaWindow(QMainWindow):
             return resolve_char_santa_dest(char_name, self.cfg)
 
     def _get_custom_reset_lv_for_char(self, char_name: str) -> Optional[int]:
+        cname = str(char_name or "").strip()
+        if not cname:
+            return None
         with self._cfg_lock:
             per = self.cfg.get("per_account_reset_level") or {}
-            if char_name and char_name in per:
+            raw = per.get(cname)
+            if raw is None:
+                clow = cname.lower()
+                for k, v in per.items():
+                    if str(k).strip().lower() == clow:
+                        raw = v
+                        break
+            if raw is not None:
                 try:
-                    val = int(per[char_name])
+                    val = int(raw)
                     if val > 0:
                         return val
                 except Exception:

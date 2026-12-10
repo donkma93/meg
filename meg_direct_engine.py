@@ -3459,19 +3459,28 @@ function recordQuestNoticeText(rawText) {
         var clean = String(rawText).replace(/<[^>]+>/g, "").trim();
         if (clean.length < 5 || clean.length > 180) return false;
         var low = clean.toLowerCase();
-        var mFrac = low.match(/(\d+)\s*(?:\/|of|de)\s*(\d+)/i) || low.match(/(\d+)\s*\/\s*(\d+)/);
-        if (!mFrac) return false;
-        var kCur = parseInt(mFrac[1], 10);
-        var kMax = parseInt(mFrac[2], 10);
-        if (isNaN(kCur) || kCur <= 0 || kCur > 200 || isNaN(kMax) || kMax < 1 || kMax > 200) return false;
+        var reFrac = /(\d+)\s*(?:\/|\bof\b|\bde\b)\s*(\d+)/gi;
+        var mFrac = null;
+        var lastValid = null;
+        while ((mFrac = reFrac.exec(low)) !== null) {
+            var cTry = parseInt(mFrac[1], 10);
+            var mTry = parseInt(mFrac[2], 10);
+            if (!isNaN(cTry) && cTry >= 0 && cTry <= 200 && !isNaN(mTry) && mTry >= 1 && mTry <= 200) {
+                lastValid = [cTry, mTry];
+            }
+        }
+        if (!lastValid) return false;
+        var kCur = lastValid[0];
+        var kMax = lastValid[1];
+        if (kCur <= 0) return false;
         var mid = null;
-        if (low.indexOf("dark elf") !== -1 || low.indexOf("darkelf") !== -1 || low.indexOf("elfa negra") !== -1 || low.indexOf("hắc yêu") !== -1 || (low.indexOf("dark") !== -1 && low.indexOf("elf") !== -1)) {
+        if (low.indexOf("dark elf") !== -1 || low.indexOf("darkelf") !== -1 || low.indexOf("elfa negra") !== -1 || low.indexOf("elfo negro") !== -1 || low.indexOf("hắc yêu") !== -1 || low.indexOf("hac yeu") !== -1 || (low.indexOf("dark") !== -1 && low.indexOf("elf") !== -1)) {
             mid = "412";
         } else if (low.indexOf("balram") !== -1) {
             mid = "409";
-        } else if (low.indexOf("death spirit") !== -1 || low.indexOf("deathspirit") !== -1 || low.indexOf("spirit") !== -1 || low.indexOf("espirito") !== -1 || low.indexOf("espírito") !== -1 || low.indexOf("linh hồn") !== -1 || low.indexOf("linh hon") !== -1) {
+        } else if (low.indexOf("death spirit") !== -1 || low.indexOf("deathspirit") !== -1 || low.indexOf("spirit") !== -1 || low.indexOf("espirito") !== -1 || low.indexOf("espírito") !== -1 || low.indexOf("espiritu") !== -1 || low.indexOf("espíritu") !== -1 || low.indexOf("linh hồn") !== -1 || low.indexOf("linh hon") !== -1 || low.indexOf("tử linh") !== -1 || low.indexOf("tu linh") !== -1 || low.indexOf("hồn ma") !== -1 || low.indexOf("hon ma") !== -1) {
             mid = "410";
-        } else if (low.indexOf("soram") !== -1) {
+        } else if (low.indexOf("soram") !== -1 || low.indexOf("soran") !== -1) {
             mid = "411";
         }
         if (!mid) return false;
@@ -3485,6 +3494,7 @@ function recordQuestNoticeText(rawText) {
 }
 
 var questNoticeHook = null;
+var questNoticeFrameHook = null;
 try {
     var canOff = off('__CHAT_ADD_NOTICE__');
     if (!canOff.isNull()) {
@@ -3505,6 +3515,26 @@ try {
         });
     }
 } catch (eQNHook) {}
+try {
+    var nfaOff = off('__NOTICE_FRAME_ADD__');
+    if (!nfaOff.isNull()) {
+        questNoticeFrameHook = Interceptor.attach(baseAddr.add(nfaOff), {
+            onEnter: function(args) {
+                if (shuttingDown) return;
+                try {
+                    var strPtr = args[1];
+                    if (strPtr && !strPtr.isNull()) {
+                        var sLen = strPtr.add(0x10).readS32();
+                        if (sLen > 4 && sLen < 200) {
+                            var txt = strPtr.add(0x14).readUtf16String(sLen);
+                            recordQuestNoticeText(txt);
+                        }
+                    }
+                } catch (eQNF) {}
+            }
+        });
+    }
+} catch (eQNFHook) {}
 
 function getIl2CppClassNameSafe(objPtr) {
     if (!objPtr || objPtr.isNull()) return "";
@@ -8060,7 +8090,12 @@ rpc.exports = {
                         var entries = mkDict.add(0x18).readPointer();
                         var count = mkDict.add(0x20).readS32();
                         if (!entries.isNull() && count > 0 && count <= 128) {
-                            for (var ei = 0; ei < count; ei++) {
+                            var entriesLen = count;
+                            try {
+                                var eArrLen = entries.add(0x18).readS32();
+                                if (eArrLen > 0 && eArrLen < entriesLen) entriesLen = eArrLen;
+                            } catch (eEAL) {}
+                            for (var ei = 0; ei < entriesLen; ei++) {
                                 var eAddr = entries.add(0x20 + ei * 16);
                                 var hc = eAddr.readS32();
                                 if (hc < 0) continue;
@@ -12945,6 +12980,16 @@ rpc.exports = {
             }
         } catch (eH) {}
         try {
+            if (questNoticeHook !== null) {
+                questNoticeHook.detach();
+                questNoticeHook = null;
+            }
+            if (questNoticeFrameHook !== null) {
+                questNoticeFrameHook.detach();
+                questNoticeFrameHook = null;
+            }
+        } catch (eQNDet) {}
+        try {
             if (guiHook !== null) {
                 guiHook.detach();
                 guiHook = null;
@@ -13390,6 +13435,7 @@ class MegDirectEngine:
             "__PLAYER_CHANGE_UP__": o("player_change_up"),
             "__UI_QUEST_NPC_WINDOW__": o("ui_quest_npc_window"),
             "__CHAT_ADD_NOTICE__": o("chat_add_notice"),
+            "__NOTICE_FRAME_ADD__": o("notice_frame_add"),
             "__DATA_TYPE_INFO__": o("data_type_info"),
             "__DATA_GET_INSTANCE__": o("data_get_instance"),
             "__UNIT_ENTER_GATE__": o("unit_enter_gate"),

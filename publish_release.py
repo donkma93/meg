@@ -39,7 +39,7 @@ def get_current_app_version() -> str:
             if m:
                 v = m.group(1).strip()
                 return v if v.startswith("v") else f"v{v}"
-    return "v1.7.0"
+    return "v1.7.1"
 
 def get_github_token() -> str:
     p = subprocess.Popen(
@@ -186,40 +186,38 @@ if __name__ == "__main__":
     body = f"""## Phiên bản chính thức MEGAMU Auto Train Dashboard {version} (MEGATEAM - Pure Qt6 Edition)
 
 ### Điểm nổi bật & Nâng cấp quan trọng trong bản {version}:
-- **Thuần Native Qt6 (`meg_gui_qt`) — Loại bỏ hoàn toàn `meg_gui` (Tkinter/CustomTkinter) cũ:**
-  - Tách gọn lõi xử lý headless sang `meg_dashboard_core.py`, loại bỏ hoàn toàn `meg_gui.py` và các thư viện Tkinter/CustomTkinter khỏi bộ cài đặt — file cài đặt gọn nhẹ hơn, khởi động nhanh hơn và tối ưu 100% cho giao diện Qt6 60FPS.
+- **Sửa triệt để hiển thị Nhiệm Vụ Cấp 3 — Barracks (Balram / Death Spirit / Soram):**
+  - Hiển thị đầy đủ 3 dòng quái (`Balram`, `Death Spirit`, `Soram`) kèm trạng thái (`✓` xong / `▶` đang diệt / `•` chờ), tự động giãn chiều cao hàng & bổ sung tooltip chi tiết để không bao giờ bị cắt chữ sau khi diệt xong Balram.
+  - Cột `Nhiệm vụ hiện tại` tự cập nhật theo quái mục tiêu (`Balram` → `Death Spirit` → `Soram` → `Trả Devin`) và ghi log trực tiếp tiến độ từng mốc kill.
+  - Bổ sung hook `NoticeFrame` (`C1:0D` đầy đủ mọi nhánh) song song `ChatFrame` để bắt chính xác 100% thông báo diệt quái Barracks & Refuge theo thời gian thực.
 
-- **Khắc phục triệt để hệ thống Mirror (Double Goer) cho bản cập nhật Game mới:**
-  - Sửa chính xác stream cipher Direct Socket Fast-Path (`pkt_enc_ngjg`), hook phản hồi vào cổng (`mirror_enter_recv`), teleport sang Event Map (`mirror_teleport_event`) và bộ hook Zero-Confirm (`MHelperUI`), đảm bảo Cướp Cổng / Vào Cửa / Zero-Confirm hoạt động ổn định, không rớt gói hay lỗi popup.
-  - Đồng bộ toàn bộ Game Offsets cho bản cập nhật `GameAssembly.dll` mới nhất.
+- **Nâng cấp Moss Merchant & Tự động bán đồ rác:**
+  - Sửa bộ lọc giữ đồ Dragon Armor và cho phép bán sạch rác / vũ khí rác trước khi quay lại NPC Moss.
 
-- **Nâng cấp di chuyển & điều hướng bản đồ (Deep Dungeon & Gate Navigator):**
-  - Chuẩn hóa lệnh dịch chuyển `/move` cho các map nhiều từ (`Deep Dungeon 1..5`, `Swamp of Darkness`, `Kubera Mine`, `Atlans Abyss 1..3`) và cải thiện chuyển cổng tự động.
-
-- **Bổ sung tiện ích Gom Bùa, Sắp xếp Rương & Cất Zen:**
-  - Hỗ trợ **Gom Bùa** (`Talisman of Luck`, `Talisman of Chaos Assembly`), gom chồng và tự động cất kho.
-  - Tối ưu hóa quản lý hòm đồ, rà soát và dọn đồ rác Moss Merchant / Silvia.
+- **Cập nhật Game Offsets & Tối ưu ổn định:**
+  - Đồng bộ toàn bộ Offsets cho bản cập nhật `GameAssembly.dll` mới nhất và cải thiện hệ thống Auto Report / PK / Quest.
 """
 
     release = create_or_get_release(token, version, title, body)
     upload_url = release["upload_url"]
     existing_assets = [a["name"] for a in release.get("assets", [])]
 
-    # Tim file exe tu Release_MEGAMU hoac Release_MEGAMU_Secure
-    cand1 = BASE_DIR / "Release_MEGAMU" / "MEGAMU Auto Train Dashboard.exe"
-    cand2 = BASE_DIR / "Release_MEGAMU_Secure" / "MEGAMU Auto Train Dashboard.exe"
-    
+    # Tim file exe moi nhat tu installer_staging (build_meg_qt_installer.py), Release_MEGAMU hoac Release_MEGAMU_Secure
+    cand_folders = [
+        BASE_DIR / "installer_staging",
+        BASE_DIR / "Release_MEGAMU",
+        BASE_DIR / "Release_MEGAMU_Secure",
+    ]
+    found_cands = [
+        (folder / "MEGAMU Auto Train Dashboard.exe", folder)
+        for folder in cand_folders
+        if (folder / "MEGAMU Auto Train Dashboard.exe").exists()
+    ]
     release_folder = None
     exe_file = None
-    if cand1.exists() and cand2.exists():
-        if cand1.stat().st_mtime >= cand2.stat().st_mtime:
-            exe_file, release_folder = cand1, BASE_DIR / "Release_MEGAMU"
-        else:
-            exe_file, release_folder = cand2, BASE_DIR / "Release_MEGAMU_Secure"
-    elif cand1.exists():
-        exe_file, release_folder = cand1, BASE_DIR / "Release_MEGAMU"
-    elif cand2.exists():
-        exe_file, release_folder = cand2, BASE_DIR / "Release_MEGAMU_Secure"
+    if found_cands:
+        exe_file, release_folder = max(found_cands, key=lambda pair: pair[0].stat().st_mtime)
+        print(f"[*] Chon ban build moi nhat tu: {release_folder} ({exe_file.stat().st_size / (1024*1024):.2f} MB)")
 
     zip_file = BASE_DIR / f"MEGAMU_Auto_Train_Dashboard_{version}.zip"
     if zip_file.exists():

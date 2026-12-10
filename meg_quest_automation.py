@@ -422,8 +422,14 @@ def summarize_quest_snapshot(snap: Dict[str, Any], cfg: Optional[Dict[str, Any]]
 
     is_special_no_c2 = cls_id in SKIP_CLASS2_CLASSES
 
-    def _result(next_action: str, q_label: str, prog: str, reason: str = "") -> Dict[str, Any]:
-        return {
+    def _result(
+        next_action: str,
+        q_label: str,
+        prog: str,
+        reason: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        out = {
             "ok": True,
             "name": str(snap.get("name") or ""),
             "class_id": cls_id,
@@ -440,6 +446,9 @@ def summarize_quest_snapshot(snap: Dict[str, Any], cfg: Optional[Dict[str, Any]]
             "quest_items": items,
             "monster_kills": kills,
         }
+        if extra:
+            out.update(extra)
+        return out
 
     # --- 1. NHIỆM VỤ CẤP 2 (Sebina the Priest — Quest 0 & 1) ---
     if mode in ("all_2_3", "class2_only") and not is_special_no_c2 and change_up == 0:
@@ -528,14 +537,54 @@ def summarize_quest_snapshot(snap: Dict[str, Any], cfg: Optional[Dict[str, Any]]
             if level < 400:
                 return _result("NEED_LEVEL", "Cấp 3 (B2: Barracks)", f"Lv {level}/400", "Cần đạt Level 400 để làm NV Barracks")
             req_b = max(1, int(cfg.get("barracks_req_count", BARRACKS_REQ_COUNT) or BARRACKS_REQ_COUNT))
-            prog_q5 = f"Bal:{k_balram}/{req_b} · DS:{k_death}/{req_b} · Sor:{k_soram}/{req_b}"
             if q5 != QUEST_STATE_ACCEPT:
                 if zen < 7_000_000:
                     return _result("NEED_ZEN", "Cấp 3 (B2: Barracks)", f"Zen {zen:,}/7M", "Cần tối thiểu 7.000.000 Zen cho Cấp 3 (B2)")
                 return _result("Q5_ACCEPT", "Cấp 3 (B2: Barracks)", "Chưa nhận (Priest Devin)")
-            if k_balram >= req_b and k_death >= req_b and k_soram >= req_b:
-                return _result("Q5_COMPLETE", "Cấp 3 (B2: Barracks)", f"{prog_q5} · Về trả Devin")
-            return _result("Q5_FARM_BARRACKS", "Cấp 3 (B2: Barracks)", prog_q5)
+
+            b_entries = [
+                (MONSTER_BALRAM, "Balram", k_balram),
+                (MONSTER_DEATH_SPIRIT, "Death Spirit", k_death),
+                (MONSTER_SORAM, "Soram", k_soram),
+            ]
+            active_mob_id = None
+            active_mob_name = ""
+            for m_id, m_name, m_cnt in b_entries:
+                if m_cnt < req_b:
+                    active_mob_id = m_id
+                    active_mob_name = m_name
+                    break
+
+            b_lines = []
+            b_detail = []
+            for m_id, m_name, m_cnt in b_entries:
+                is_done = m_cnt >= req_b
+                is_active = (m_id == active_mob_id)
+                prefix = "✓" if is_done else ("▶" if is_active else "•")
+                b_lines.append(f"{prefix} {m_name}: {m_cnt}/{req_b}")
+                b_detail.append({
+                    "id": m_id,
+                    "name": m_name,
+                    "kills": m_cnt,
+                    "req": req_b,
+                    "done": is_done,
+                    "active": is_active,
+                })
+
+            if active_mob_id is None:
+                b_lines[-1] = f"{b_lines[-1]} · Về trả Devin"
+                return _result(
+                    "Q5_COMPLETE",
+                    "Cấp 3 (B2: Trả Devin)",
+                    "\n".join(b_lines),
+                    extra={"barracks_progress": b_detail, "active_barracks_monster": ""},
+                )
+            return _result(
+                "Q5_FARM_BARRACKS",
+                f"Cấp 3 (B2: {active_mob_name})",
+                "\n".join(b_lines),
+                extra={"barracks_progress": b_detail, "active_barracks_monster": active_mob_name},
+            )
 
         # Quest 6: Refuge of Balgass (1 Dark Elf)
         if q6 != QUEST_STATE_FINISH:
@@ -692,6 +741,7 @@ class QuestSlotRunner:
         expected_map_id: Optional[int] = None,
         status_label: Optional[str] = None,
         summary: Optional[Dict[str, Any]] = None,
+        summary_getter: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
     ) -> bool:
         init_info = eng.get_player_info(max_age=0.15) or {}
         if expected_map_id is not None and _read_map_id(init_info) != int(expected_map_id):
@@ -746,9 +796,17 @@ class QuestSlotRunner:
                 last_issue = now
 
             if status_label and (now - last_status_emit) >= 2.0:
+                live_summary = summary
+                if summary_getter is not None:
+                    try:
+                        fresh = summary_getter()
+                        if fresh:
+                            live_summary = fresh
+                    except Exception:
+                        pass
                 self._emit_status(
                     f"{status_label} ({px},{py}) -> ({tx},{ty}) [còn {int(dist)} ô]",
-                    summary,
+                    live_summary,
                     color="#38bdf8",
                 )
                 last_status_emit = now
@@ -1171,10 +1229,20 @@ class QuestSlotRunner:
         req_b = max(1, int(cfg.get("barracks_req_count", BARRACKS_REQ_COUNT) or BARRACKS_REQ_COUNT))
         start_ts = time.time()
         active_spot_key: Optional[str] = None
+        active_mob_name_prev: Optional[str] = None
         patrol_idx = 0
         last_mob_kills = -1
         last_kill_ts = time.time()
         has_mob_radar = hasattr(eng, "find_living_monster")
+
+        def _refresh_barracks_summary() -> Optional[Dict[str, Any]]:
+            try:
+                cur_s = eng.get_quest_state() or {}
+                if cur_s.get("ok"):
+                    return summarize_quest_snapshot(cur_s, cfg)
+            except Exception:
+                pass
+            return None
 
         while not self._stop_event.is_set():
             if time.time() - start_ts > timeout_s:
@@ -1184,6 +1252,9 @@ class QuestSlotRunner:
             snap = eng.get_quest_state() or {}
             summary = summarize_quest_snapshot(snap, cfg)
             kills = snap.get("monster_kills") or {}
+            k_bal = get_monster_kill_count(kills, MONSTER_BALRAM)
+            k_ds = get_monster_kill_count(kills, MONSTER_DEATH_SPIRIT)
+            k_sor = get_monster_kill_count(kills, MONSTER_SORAM)
 
             # Tìm loại quái chưa đủ số lượng (mặc định 20/20/20 tại 3 khu riêng biệt)
             target_mob = None
@@ -1218,15 +1289,34 @@ class QuestSlotRunner:
             zone_switched = (active_spot_key != spot_key)
             patrol_forced = False
             if zone_switched:
+                if active_mob_name_prev:
+                    self.log(
+                        f"✓ Đã xong [{active_mob_name_prev}] ({req_cnt}/{req_cnt}) · "
+                        f"Tiến độ: Balram {k_bal}/{req_b} · Death Spirit {k_ds}/{req_b} · Soram {k_sor}/{req_b}",
+                        "SUCCESS",
+                    )
                 active_spot_key = spot_key
+                active_mob_name_prev = mob_name
                 patrol_idx = 0
                 last_mob_kills = cur_cnt
                 last_kill_ts = time.time()
                 self.log(
-                    f"→ Chuyển sang Khu {z_idx}/3 Barracks [{mob_name}] ({base_sx}, {base_sy}) · hiện có {cur_cnt}/{req_cnt}",
+                    f"→ Chuyển sang Khu {z_idx}/3 Barracks [{mob_name}] ({base_sx}, {base_sy}) · "
+                    f"hiện có {cur_cnt}/{req_cnt} (Bal {k_bal}/{req_b} · DS {k_ds}/{req_b} · Sor {k_sor}/{req_b})",
                     "INFO",
                 )
+                self._emit_status(
+                    f"Khu {z_idx}/3: {mob_name} ({cur_cnt}/{req_cnt})",
+                    summary,
+                    color="#38bdf8",
+                )
             elif cur_cnt != last_mob_kills:
+                if cur_cnt > last_mob_kills:
+                    self.log(
+                        f"⚔️ Barracks [{mob_name}]: {cur_cnt}/{req_cnt} "
+                        f"(Balram {k_bal}/{req_b} · Death Spirit {k_ds}/{req_b} · Soram {k_sor}/{req_b})",
+                        "INFO",
+                    )
                 last_mob_kills = cur_cnt
                 last_kill_ts = time.time()
             elif len(patrol_pts) > 1 and (time.time() - last_kill_ts) >= 35.0:
@@ -1250,6 +1340,7 @@ class QuestSlotRunner:
                 if self._move_to_coord(
                     eng, sx, sy, arrive_dist=4.5, timeout_s=90.0, expected_map_id=MAP_BARRACKS,
                     status_label=f"Chạy sang Khu {z_idx}/3 ({mob_name})", summary=summary,
+                    summary_getter=_refresh_barracks_summary,
                 ):
                     eng.start_helper(sx, sy, force_restart=True)
             else:
@@ -1278,6 +1369,7 @@ class QuestSlotRunner:
                         if self._move_to_coord(
                             eng, mx, my, arrive_dist=3.5, timeout_s=18.0, expected_map_id=MAP_BARRACKS,
                             status_label=f"Đuổi {mob_name}", summary=summary,
+                            summary_getter=_refresh_barracks_summary,
                         ):
                             eng.start_helper(mx, my, force_restart=True)
                     else:
@@ -1301,6 +1393,7 @@ class QuestSlotRunner:
                         if self._move_to_coord(
                             eng, sx, sy, arrive_dist=4.5, timeout_s=90.0, expected_map_id=MAP_BARRACKS,
                             status_label=f"Chạy sang Khu {z_idx}/3 ({mob_name})", summary=summary,
+                            summary_getter=_refresh_barracks_summary,
                         ):
                             eng.start_helper(sx, sy, force_restart=True)
                     else:

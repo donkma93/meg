@@ -511,6 +511,90 @@ class TestAntiDisconnectPacketSafety(unittest.TestCase):
         })
         sc1.exports_sync.queue_party_invite.assert_not_called()
 
+    def test_auto_party_skips_transitioning_clients(self):
+        mgr = santa.SnowmanManager(santa.load_offsets())
+        now = time.time()
+        sc1, sc2 = MagicMock(), MagicMock()
+        for pid, sc, nm, tr in ((101, sc1, "A1", False), (102, sc2, "A2", True)):
+            mgr._workers[pid] = MagicMock()
+            mgr._sessions[pid] = (MagicMock(), sc)
+            snap = _acc(pid, nm, map_id=62, x=225, y=198)
+            snap["transitioning"] = tr
+            snap["_ts"] = now
+            mgr._live_snapshots[pid] = snap
+
+        mgr._maybe_coordinate_auto_party({
+            "auto_pt_enabled": True,
+            "auto_pt_scope": "santa_only",
+            "auto_pt_leader": "",
+            "auto_pt_max_dist": 16,
+        })
+        sc1.exports_sync.queue_party_invite.assert_not_called()
+
+
+class TestSantaEntrySpotMoveAndSceneSafety(unittest.TestCase):
+    def test_dynamic_eco_fps_only_throttles_when_settled_farming(self):
+        assert santa.should_apply_eco_fps(
+            eco_fps_enabled=True, transitioning=False, settled_farming=True
+        ) is True
+        assert santa.should_apply_eco_fps(
+            eco_fps_enabled=True, transitioning=True, settled_farming=True
+        ) is False
+        assert santa.should_apply_eco_fps(
+            eco_fps_enabled=True, transitioning=False, settled_farming=False
+        ) is False
+        assert santa.should_apply_eco_fps(
+            eco_fps_enabled=False, transitioning=False, settled_farming=True
+        ) is False
+
+    def test_auto_add_points_blocks_event_square_reset_and_transition(self):
+        assert santa.should_auto_add_points(
+            phase="lorencia_leveling", map_id=0, auto_add_point=True, points=250, min_add_points=200, transitioning=False
+        ) is True
+        assert santa.should_auto_add_points(
+            phase="santa", map_id=62, auto_add_point=True, points=250, min_add_points=200, transitioning=False
+        ) is True
+        # Must NOT spam /f /a /e /c inside Event Square (40/65), during need_reset, or while scene loading
+        assert santa.should_auto_add_points(
+            phase="santa", map_id=40, auto_add_point=True, points=500, min_add_points=200, transitioning=False
+        ) is False
+        assert santa.should_auto_add_points(
+            phase="santa", map_id=65, auto_add_point=True, points=500, min_add_points=200, transitioning=False
+        ) is False
+        assert santa.should_auto_add_points(
+            phase="need_reset", map_id=0, auto_add_point=True, points=500, min_add_points=200, transitioning=False
+        ) is False
+        assert santa.should_auto_add_points(
+            phase="santa", map_id=62, auto_add_point=True, points=500, min_add_points=200, transitioning=True
+        ) is False
+
+    def test_stall_offset_picks_exact_then_cycles_neighbors_clamped(self):
+        assert santa.pick_move_target_with_stall_offset(199, 161, 0, tolerance=2) == (199, 161)
+        assert santa.pick_move_target_with_stall_offset(199, 161, 1, tolerance=2) == (200, 161)
+        assert santa.pick_move_target_with_stall_offset(199, 161, 2, tolerance=2) == (198, 161)
+        assert santa.pick_move_target_with_stall_offset(255, 0, 1, tolerance=2) == (255, 0)
+        assert santa.pick_move_target_with_stall_offset(255, 0, 4, tolerance=2) == (255, 0)
+
+    def test_frida_js_contains_scene_guards_instant_confirm_and_native_automove(self):
+        js = santa.build_snowman_frida_js(santa.load_offsets())
+        for token in (
+            "nativeStartAutoMove",
+            "nativeNpcCloseTalk",
+            "nativeWindowHide",
+            "readSceneTransitionState",
+            "getLiveRemoteWindow",
+            "pruneTimeMap",
+            "sceneSt.transitioning",
+            "nativeStopAutoMove(player, 1, ptr(0))",
+            "queuePriorityChat",
+            "clearChatQueue",
+            "setAutoConfirmSanta",
+            "needSantaDlgScan",
+            "confirmMDialogYes(d.ptr)",
+            "lastDialogConfirmAgeMs",
+        ):
+            assert token in js, f"Missing optimization/safety token in Frida JS: {token}"
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

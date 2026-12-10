@@ -163,6 +163,7 @@
   "player_change_up": "0x38",
   "ui_quest_npc_window": "0x208",
   "chat_add_notice": "0x13DA620",
+  "notice_frame_add": "0x13E8980",
   "data_type_info": "0x55FEB18",
   "data_get_instance": "0xD1C180",
   "unit_enter_gate": "0x11D2BB0",
