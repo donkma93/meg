@@ -184,10 +184,10 @@ class MossTabQt(QWidget):
         self.cb_move = QCheckBox("Tới NPC Moss")
         self.cb_auto_clean = QCheckBox("Tự dọn hòm")
         self.cb_clean_equip = QCheckBox("Ném đồ rác")
-        self.cb_sell_exc = QCheckBox("Bán Exce (trừ Rồng)")
+        self.cb_sell_exc = QCheckBox("Bán Exce (trừ Set Rồng)")
         self.cb_sell_exc.setToolTip(
-            "Bán Shop (Rhea 30,235): bán đồ rác +0..+7 (gồm +5..+7) và đồ Hoàn Hảo (Exce). "
-            "LUÔN bảo vệ: Đồ Rồng (Dragon), Divine/Archangel, Đồ Thần (Ancient), Đồ Socket, Harmony/380, đồ >= +8 và Ngọc/Vé."
+            "Bán Shop (Rhea 30,235): bán đồ rác +0..+7 (gồm +5..+7) và đồ Hoàn Hảo (Exce), kể cả vũ khí/khiên Dragon rơi từ Moss (Dragon Spear, Dragon Lance, Dragon Soul Staff, Chaos Dragon Axe, Dragon Shield...). "
+            "LUÔN bảo vệ: Set giáp Rồng (Dragon/Black/Great/Knight), Divine/Archangel, Đồ Thần (Ancient), Đồ Socket, Harmony/380, đồ >= +8 và Ngọc/Vé."
         )
         for cb in (self.cb_auto, self.cb_move):
             cb.setChecked(True)

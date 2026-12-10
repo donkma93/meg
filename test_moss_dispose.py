@@ -335,7 +335,7 @@ function assertReason(label, got, expected) {
     }
 }
 
-// 1) Đồ Rồng chuẩn TableItem MEGAMU -> LUÔN GIỮ dù allowExcellent=true và ignoreType=true!
+// 1) Set Giáp Rồng chuẩn TableItem MEGAMU (sec 7..11) -> LUÔN GIỮ dù allowExcellent=true và ignoreType=true!
 const dragonCases = [
     ["Dragon Helm (7,1)", 7*512+1, "Dragon Helm"],
     ["Black Dragon Armor (8,16)", 8*512+16, "Black Dragon Armor"],
@@ -343,19 +343,36 @@ const dragonCases = [
     ["Dragon Knight Gloves (10,29)", 10*512+29, "Dragon Knight Gloves"],
     ["Dragon Boots ext (11,67)", 11*512+67, "Dragon Boots"],
     ["Bound Dragon Helm (7,130)", 7*512+130, "[Bound] Dragon Helm"],
-    ["Dragon Slayer Shield (6,5)", 6*512+5, "Dragon Slayer Shield"],
-    ["Dragon Shield (6,13)", 6*512+13, "Dragon Shield"],
-    ["Chaos Dragon Axe (2,6)", 2*512+6, "Chaos Dragon Axe"],
-    ["Dragon Lance (3,2)", 3*512+2, "Dragon Lance"],
-    ["Dragon Spear (3,10)", 3*512+10, "Dragon Spear"],
-    ["Dragon Soul Staff (5,9)", 5*512+9, "Dragon Soul Staff"],
-    ["Dragon by ID only (no name)", 6*512+13, ""],
-    ["Dragon by Name only", 0*512+5, "Super Dragon Blade"],
+    ["Dragon Armor by ID only (no name)", 8*512+16, ""],
+    ["Dragon Armor by Name only (sec 7..11)", 7*512+99, "Super Dragon Helm"],
 ];
 for (const [lbl, idx, nm] of dragonCases) {
     const r = itemProtectionReason({ name: nm }, idx, 6, 1, 0, 0, 0, 1, -1, 7, true, true, true);
     assertReason(lbl, r, "dragon_item");
 }
+
+// 1b) Vũ khí & Khiên có chữ Dragon rơi từ Moss (sec 0..6) -> MỞ BÁN ở NPC (reason === null)
+// kể cả khi bình thường hoặc Exce <= +7, nhưng VẪN BẢO VỆ nếu Ancient / Socket / Harmony / >= +8!
+const dragonMossWeaponsSellable = [
+    ["Dragon Spear (3,10) Normal +6", 3*512+10, "Dragon Spear", 6, 0, false],
+    ["Dragon Spear (3,10) Exc +7", 3*512+10, "Dragon Spear", 7, 1, true],
+    ["Dragon Lance (3,2) Exc +6", 3*512+2, "Dragon Lance", 6, 1, true],
+    ["Chaos Dragon Axe (1,6) Exc +5", 1*512+6, "Chaos Dragon Axe", 5, 1, true],
+    ["Chaos Dragon Axe (2,6) Exc +5", 2*512+6, "Chaos Dragon Axe", 5, 1, true],
+    ["Dragon Soul Staff (5,9) Exc +7", 5*512+9, "Dragon Soul Staff", 7, 1, true],
+    ["Dragon Slayer Shield (6,5) Exc +6", 6*512+5, "Dragon Slayer Shield", 6, 1, true],
+    ["Dragon Shield (6,13) Exc +6", 6*512+13, "Dragon Shield", 6, 1, true],
+    ["Dragon Weapon by Name (sec 0)", 0*512+5, "Super Dragon Blade", 6, 1, true],
+];
+for (const [lbl, idx, nm, lvl, exc, allowExcFlag] of dragonMossWeaponsSellable) {
+    const r = itemProtectionReason({ name: nm }, idx, lvl, exc, 0, 0, 0, 1, -1, 7, false, true, allowExcFlag);
+    assertReason(lbl, r, null);
+}
+// Chốt an toàn trên Dragon Spear vẫn hoạt động:
+assertReason("Dragon Spear Exc +6 (allowExc=false)", itemProtectionReason({ name: "Dragon Spear" }, 3*512+10, 6, 1, 0, 0, 0, 1, -1, 7, false, true, false), "excellent");
+assertReason("Dragon Spear +8 over max", itemProtectionReason({ name: "Dragon Spear" }, 3*512+10, 8, 1, 0, 0, 0, 1, -1, 7, false, true, true), "level_over_max");
+assertReason("Dragon Spear Ancient", itemProtectionReason({ name: "Dragon Spear" }, 3*512+10, 6, 0, 5, 0, 0, 1, -1, 7, false, true, true), "ancient");
+assertReason("Dragon Spear Socket", itemProtectionReason(makeSocketPtr([254, 255, 255, 255, 255], "Dragon Spear"), 3*512+10, 6, 1, 0, 0, 0, 1, -1, 7, false, true, true), "socket");
 
 // 2) Divine / Archangel -> LUÔN GIỮ kể cả khi allowExcellent=true
 assertReason("Divine Sword (0,19)", itemProtectionReason({ name: "Divine Sword of Archangel" }, 0*512+19, 6, 1, 0, 0, 0, 1, -1, 7, false, true, true), "divine_or_dragon");

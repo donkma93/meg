@@ -154,12 +154,19 @@ const tests = [
     {{ name: "Dark Stinger Bow (Manual Clean)", sec: 4, type: 24, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 1, mossCat: -1, expectedProtected: false }},
     {{ name: "Bone Blade (Manual Clean)", sec: 0, type: 22, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 1, mossCat: -1, expectedProtected: false }},
 
-    // 2. Vũ khí Thần / Thiên Sứ / Rồng thật -> BẢO VỆ TUYỆT ĐỐI (protected = true)
+    // 2. Vũ khí Thần / Thiên Sứ & Set Giáp Rồng -> BẢO VỆ TUYỆT ĐỐI (protected = true)
     {{ name: "Divine Archangel Bow", sec: 4, type: 18, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: 2, expectedProtected: true }},
     {{ name: "Blessed Divine Archangel Bow", sec: 4, type: 26, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: 2, expectedProtected: true }},
     {{ name: "Divine Archangel Sword", sec: 0, type: 19, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: 0, expectedProtected: true }},
-    {{ name: "Dragon Spear", sec: 3, type: 10, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: 0, expectedProtected: true }},
-    {{ name: "Chaos Dragon Axe", sec: 1, type: 6, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: 0, expectedProtected: true }},
+    {{ name: "Dragon Helm", sec: 7, type: 1, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: -1, expectedProtected: true }},
+    {{ name: "Dragon Knight Armor", sec: 8, type: 29, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: -1, expectedProtected: true }},
+
+    // 2b. Vũ khí / Khiên có chữ Dragon rơi từ Moss (sec 0..6) -> KHÔNG chặn nhầm (protected = false khi thường <= +6)
+    {{ name: "Dragon Spear", sec: 3, type: 10, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: 0, expectedProtected: false }},
+    {{ name: "Dragon Lance", sec: 3, type: 2, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: 0, expectedProtected: false }},
+    {{ name: "Chaos Dragon Axe", sec: 1, type: 6, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: 0, expectedProtected: false }},
+    {{ name: "Dragon Soul Staff", sec: 5, type: 9, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: 3, expectedProtected: false }},
+    {{ name: "Dragon Shield", sec: 6, type: 13, lvl: 0, exc: 0, anc: 0, sock: 0, harm: 0, luck: 0, mossCat: 4, expectedProtected: false }},
 
     // 3. Đồ thường nhưng có thuộc tính quý (Exc, Socket, Set, >= +7) -> BẢO VỆ TUYỆT ĐỐI (protected = true)
     {{ name: "Dark Stinger Bow Excellent", sec: 4, type: 24, lvl: 0, exc: 1, anc: 0, sock: 0, harm: 0, luck: 1, mossCat: 2, expectedProtected: true }},

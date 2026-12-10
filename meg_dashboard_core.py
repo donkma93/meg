@@ -3691,8 +3691,8 @@ class SlotController:
             return _runner()
 
     JUNK_REASON_LABELS = {
-        "dragon_item": "Đồ Rồng (Dragon)",
-        "divine_or_dragon": "Divine/Rồng",
+        "dragon_item": "Set giáp Rồng (Dragon)",
+        "divine_or_dragon": "Divine/Set Rồng",
         "excellent": "Hoàn Hảo (Exc)",
         "ancient": "Thần/Set (Ancient)",
         "socket": "Socket/380",
@@ -3717,12 +3717,14 @@ class SlotController:
             eng.attach()
         try:
             clean_equip = bool(getattr(self, "moss_clean_equipment_trash", True))
+            sell_exc = bool(getattr(self, "moss_sell_excellent", True))
             res = eng.analyze_junk_inventory(
                 category=-1,
-                max_junk_level=int(getattr(self, "moss_max_junk_level", 6) or 6),
+                max_junk_level=7 if sell_exc else int(getattr(self, "moss_max_junk_level", 6) or 6),
                 protected_slots=[],
                 ignore_type_heuristics=bool(getattr(self, "moss_ignore_junk_type", False)),
                 clean_equipment_trash=clean_equip,
+                allow_excellent=sell_exc,
             )
         except Exception as e:
             self.app.append_moss_log(f"[Slot {self.slot_idx:02d}] ❌ Lỗi phân tích hòm đồ: {e}")

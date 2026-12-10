@@ -327,6 +327,59 @@ class TestCoreAndWorkerFixes(unittest.TestCase):
         assert "new_pk_killer_arrived" in wk_src
         assert "death_edge = (cur_death_count > self.last_death_count) or (is_dead and not self._last_dead_state)" in wk_src
 
+    def test_moss_dragon_weapons_sellable_while_dragon_armor_protected(self):
+        import subprocess
+        eng_src = Path(ROOT / "meg_direct_engine.py").read_text(encoding="utf-8")
+        start = eng_src.find("function isDivineOrDragonItem(")
+        end = eng_src.find("var nativeGetGameUI = null;", start)
+        self.assertGreater(start, 0)
+        self.assertGreater(end, start)
+        js_block = eng_src[start:end]
+
+        runner = f"""
+function getItemName(ptr) {{ return (ptr && ptr.name) ? ptr.name : ""; }}
+{js_block}
+function assertEq(lbl, got, exp) {{
+    if (got !== exp) {{
+        console.error("FAIL [" + lbl + "]: expected=" + exp + " got=" + got);
+        process.exit(1);
+    }}
+}}
+// Moss Dragon weapons & shields (sec 0..6) must be sellable (normal & Exc <= +7)
+const sellable = [
+    ["Dragon Spear Normal +5", 3*512+10, "Dragon Spear", 5, 0, false],
+    ["Dragon Spear Exc +7", 3*512+10, "Dragon Spear", 7, 1, true],
+    ["Dragon Lance Exc +6", 3*512+2, "Dragon Lance", 6, 1, true],
+    ["Chaos Dragon Axe (1,6) Exc +5", 1*512+6, "Chaos Dragon Axe", 5, 1, true],
+    ["Chaos Dragon Axe (2,6) Exc +5", 2*512+6, "Chaos Dragon Axe", 5, 1, true],
+    ["Dragon Soul Staff Exc +7", 5*512+9, "Dragon Soul Staff", 7, 1, true],
+    ["Dragon Slayer Shield Exc +6", 6*512+5, "Dragon Slayer Shield", 6, 1, true],
+    ["Dragon Shield Exc +6", 6*512+13, "Dragon Shield", 6, 1, true],
+];
+for (const [lbl, idx, nm, lvl, exc, allowExc] of sellable) {{
+    assertEq(lbl, itemProtectionReason({{ name: nm }}, idx, lvl, exc, 0, 0, 0, 1, -1, 7, false, true, allowExc), null);
+}}
+// Dragon Spear safety guards still apply
+assertEq("Dragon Spear Exc allowExc=false", itemProtectionReason({{ name: "Dragon Spear" }}, 3*512+10, 6, 1, 0, 0, 0, 1, -1, 7, false, true, false), "excellent");
+assertEq("Dragon Spear +8", itemProtectionReason({{ name: "Dragon Spear" }}, 3*512+10, 8, 0, 0, 0, 0, 1, -1, 7, false, true, true), "level_over_max");
+assertEq("Dragon Spear Ancient", itemProtectionReason({{ name: "Dragon Spear" }}, 3*512+10, 5, 0, 5, 0, 0, 1, -1, 7, false, true, true), "ancient");
+// Dragon Armor Sets (sec 7..11) and Divine/Archangel remain strictly protected
+const protectedItems = [
+    ["Dragon Helm (7,1)", 7*512+1, "Dragon Helm", "dragon_item"],
+    ["Black Dragon Armor (8,16)", 8*512+16, "Black Dragon Armor", "dragon_item"],
+    ["Great Dragon Pants (9,21)", 9*512+21, "Great Dragon Pants", "dragon_item"],
+    ["Dragon Knight Gloves (10,29)", 10*512+29, "Dragon Knight Gloves", "dragon_item"],
+    ["Divine Sword (0,19)", 0*512+19, "Divine Sword of Archangel", "divine_or_dragon"],
+];
+for (const [lbl, idx, nm, exp] of protectedItems) {{
+    assertEq(lbl, itemProtectionReason({{ name: nm }}, idx, 6, 1, 0, 0, 0, 1, -1, 7, true, true, true), exp);
+}}
+console.log("MOSS_DRAGON_WEAPON_RULE_OK");
+"""
+        proc = subprocess.run(["node", "-e", runner], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(proc.returncode, 0, f"Node test failed:\n{proc.stderr}\n{proc.stdout}")
+        self.assertIn("MOSS_DRAGON_WEAPON_RULE_OK", proc.stdout)
+
     def test_zero_offset_leak_gate_still_passes(self):
         import build_secure_release
         assert build_secure_release.audit_zero_offset_leaks() is True

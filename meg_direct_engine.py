@@ -3027,19 +3027,21 @@ function isDragonItem(itemPtr, itemIndex) {
     var sec = Math.floor(itemIndex / 512);
     var type = itemIndex % 512;
 
-    // 1. ID Đồ Rồng xác minh 100% từ TableItem trong RAM MEGAMU:
+    // 0. Không bảo vệ vũ khí / khiên có chữ Dragon rơi từ Moss (sec 0..6):
+    // Dragon Spear (3,10), Dragon Lance (3,2), Chaos Dragon Axe (1,6)/(2,6),
+    // Dragon Soul Staff (5,9), Dragon Slayer Shield (6,5), Dragon Shield (6,13)...
+    // Các món này được bán/dọn theo luật chuẩn (vẫn giữ nếu Ancient/Socket/Harmony/cấp >= +8 hoặc Divine/Archangel).
+    if (itemIndex >= 0 && sec >= 0 && sec <= 6) {
+        return false;
+    }
+
+    // 1. ID Set Giáp Rồng (sec 7..11) xác minh 100% từ TableItem trong RAM MEGAMU:
     // - Set Rồng (sec 7..11): Dragon (1), Black Dragon (16), Great Dragon (21), Dragon Knight (29), Dragon mở rộng (67), [Bound] Dragon (130)
     if (sec >= 7 && sec <= 11 && (type === 1 || type === 16 || type === 21 || type === 29 || type === 67 || type === 130)) {
         return true;
     }
-    // - Khiên Rồng (sec 6): Dragon Slayer Shield (5), Dragon Shield (13)
-    if (sec === 6 && (type === 5 || type === 13)) return true;
-    // - Vũ khí Rồng: Chaos Dragon Axe (sec 2, type 6), Dragon Lance (sec 3, type 2), Dragon Spear (sec 3, type 10), Dragon Soul Staff (sec 5, type 9)
-    if (sec === 2 && type === 6) return true;
-    if (sec === 3 && (type === 2 || type === 10)) return true;
-    if (sec === 5 && type === 9) return true;
 
-    // 2. Fallback theo tên vật phẩm (hỗ trợ EN/PT/ES/VN)
+    // 2. Fallback theo tên vật phẩm cho Set Giáp Rồng (sec 7..11 hoặc itemIndex < 0; hỗ trợ EN/PT/ES/VN)
     var name = getItemName(itemPtr).toLowerCase();
     if (name.length > 0) {
         if (name.indexOf("dragon") !== -1 || name.indexOf("dragao") !== -1 || name.indexOf("dragão") !== -1 || name.indexOf("rồng") !== -1) {
