@@ -589,6 +589,111 @@ console.log("MOSS_DRAGON_WEAPON_RULE_OK");
             assert bag_c == []
             ctrl_c._move_back_to_moss.assert_called_once_with(eng_c)
 
+    def test_stop_mirror_is_non_blocking_on_ui_thread(self):
+        import threading
+        import time
+        from unittest import mock
+        from meg_dashboard_core import DashboardHeadlessMixin, SlotController
+
+        rpc_done_events = []
+
+        class _SlowEng:
+            def __init__(self, slot_idx):
+                self.slot_idx = slot_idx
+                self.is_ready = True
+                self.turbo_stopped = False
+                self.move_stopped = False
+                self.ev = threading.Event()
+                rpc_done_events.append(self.ev)
+
+            def stop_native_mirror_turbo(self):
+                time.sleep(0.25)
+                self.turbo_stopped = True
+                self.ev.set()
+                return {"stopped": True}
+
+            def stop_auto_move(self):
+                time.sleep(0.25)
+                self.move_stopped = True
+                return True
+
+        class _DummyMirrorApp(DashboardHeadlessMixin):
+            def __init__(self):
+                self.controllers = []
+                self.mirror_view = mock.MagicMock()
+                self._after_cbs = []
+                self.logs = []
+
+            def after(self, ms, cb):
+                self._after_cbs.append(cb)
+
+            def append_mirror_log(self, msg):
+                self.logs.append(msg)
+
+            def _get_current_or_upcoming_mirror_event_key(self):
+                return "2026-12-11_08:10_event"
+
+        app = _DummyMirrorApp()
+        slow_engines = []
+        # 6 slots: slots 1..3 actively sniping/running Mirror, slots 4..6 idle (not running Mirror)
+        for i in range(1, 7):
+            c = SlotController.__new__(SlotController)
+            c.slot_idx = i
+            c.char_name = f"Char{i}"
+            c.assigned_pid = 10000 + i
+            c.engine = _SlowEng(i)
+            slow_engines.append(c.engine)
+            c.mirror_enabled = True
+            c.mirror_running = (i <= 2)
+            c.mirror_sniping = (i <= 3)
+            c._mirror_dungeon_running = (i == 1)
+            c._mirror_lock = threading.Lock()
+            c.app = app
+            app.controllers.append(c)
+
+        # Hold slot 1's _mirror_lock to verify Stop NEVER blocks on _mirror_lock!
+        with app.controllers[0]._mirror_lock:
+            t0 = time.perf_counter()
+            app.stop_all_mirror_auto()
+            elapsed = time.perf_counter() - t0
+
+        # MUST return almost immediately (< 0.15s) even though 6 engines each take 0.25-0.5s!
+        assert elapsed < 0.15, f"stop_all_mirror_auto blocked UI thread for {elapsed:.3f}s!"
+        for c in app.controllers:
+            assert c.mirror_running is False
+            assert c.mirror_sniping is False
+            assert c._mirror_dungeon_running is False
+
+        # Run queued UI callbacks -> refresh_rows() coalesced into 1 call (not 6!)
+        for cb in app._after_cbs:
+            cb()
+        assert app.mirror_view.refresh_rows.call_count == 1
+        assert len(app.logs) == 1
+
+        # Wait for parallel background RPC threads to finish
+        for ev in rpc_done_events:
+            assert ev.wait(timeout=2.0)
+        time.sleep(0.35)
+        for idx, eng in enumerate(slow_engines, start=1):
+            assert eng.turbo_stopped is True
+            if idx <= 3:
+                assert eng.move_stopped is True
+            else:
+                # Idle slots (e.g. running Auto Train) must NOT have stop_auto_move() called!
+                assert eng.move_stopped is False
+
+        # Per-row stop_mirror_turbo_sniping must also be non-blocking (< 0.05s)
+        c1 = app.controllers[0]
+        c1.mirror_sniping = True
+        eng_row = _SlowEng(99)
+        c1.engine = eng_row
+        t1 = time.perf_counter()
+        assert c1.stop_mirror_turbo_sniping() is True
+        elapsed_row = time.perf_counter() - t1
+        assert elapsed_row < 0.05, f"stop_mirror_turbo_sniping blocked UI thread for {elapsed_row:.3f}s!"
+        assert eng_row.ev.wait(timeout=2.0)
+        assert eng_row.turbo_stopped is True
+
     def test_zero_offset_leak_gate_still_passes(self):
         import build_secure_release
         assert build_secure_release.audit_zero_offset_leaks() is True

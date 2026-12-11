@@ -5697,30 +5697,65 @@ class SlotController:
         self.mirror_worker_thread.start()
         return True
 
-    def stop_mirror_activity(self):
-        """Dừng khẩn cấp toàn bộ các hành động Double Goer (Chuẩn bị, Cướp cổng, Xuất kích ra bãi, Săn rương) và dừng di chuyển ngay lập tức."""
+    def stop_mirror_activity(self, async_rpc: bool = True, emit_ui: bool = True) -> bool:
+        """Dừng khẩn cấp toàn bộ các hành động Double Goer (Chuẩn bị, Cướp cổng, Xuất kích ra bãi, Săn rương).
+        KHÔNG block UI thread: lật cờ ngay lập tức và đẩy toàn bộ RPC dừng engine sang luồng nền."""
+        was_active = bool(
+            getattr(self, "mirror_running", False)
+            or getattr(self, "mirror_sniping", False)
+            or getattr(self, "_mirror_dungeon_running", False)
+        )
         self.mirror_running = False
         self.mirror_sniping = False
-        with self._mirror_lock:
-            self._mirror_dungeon_running = False
-        eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if MegDirectEngine and self.assigned_pid else None)
-        if eng:
+        self._mirror_dungeon_running = False
+
+        pid = self.assigned_pid
+        cached_eng = self.engine
+
+        def _stop_engine_rpc():
+            eng = cached_eng
+            if eng is None and MegDirectEngine and pid:
+                try:
+                    eng = MegDirectEngine.get_engine(pid)
+                except Exception:
+                    eng = None
+            if not eng:
+                return
             try:
-                if hasattr(eng, "cancel_move"):
-                    eng.cancel_move()
-                if hasattr(eng, "stop_auto_move"):
-                    eng.stop_auto_move()
                 if hasattr(eng, "stop_native_mirror_turbo"):
                     eng.stop_native_mirror_turbo()
             except Exception:
                 pass
-        self.app.after(0, lambda: self.app.update_mirror_slot_ui_state(self.slot_idx, is_running=False))
-        self.app.after(0, lambda: self.app.update_mirror_slot_status(self.slot_idx, "Đã tắt", text_color="#94a3b8"))
+            # Chỉ gọi stop_auto_move() (đã bao gồm cancel_move bên trong) khi slot thực sự đang chạy Mirror,
+            # tránh gọi trùng cancel_move + stop_auto_move và tránh làm gián đoạn Auto Train ở các slot khác!
+            if was_active:
+                try:
+                    if hasattr(eng, "stop_auto_move"):
+                        eng.stop_auto_move()
+                except Exception:
+                    pass
 
-    def stop_mirror_auto(self):
-        """Dừng Auto Double Goer cho slot này."""
-        self.stop_mirror_activity()
-        self.app.append_mirror_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] ⏹️ Đã dừng Auto Double Goer.")
+        if pid or cached_eng:
+            if async_rpc:
+                threading.Thread(
+                    target=_stop_engine_rpc,
+                    name=f"Slot{self.slot_idx:02d}_MirrorStopRPC",
+                    daemon=True,
+                ).start()
+            else:
+                _stop_engine_rpc()
+
+        if emit_ui:
+            self.app.after(0, lambda s=self.slot_idx: self.app.update_mirror_slot_ui_state(s, is_running=False))
+            self.app.after(0, lambda s=self.slot_idx: self.app.update_mirror_slot_status(s, "Đã tắt", text_color="#94a3b8"))
+        return was_active
+
+    def stop_mirror_auto(self, async_rpc: bool = True, emit_log: bool = True, emit_ui: bool = True) -> bool:
+        """Dừng Auto Double Goer cho slot này (non-blocking)."""
+        was_active = self.stop_mirror_activity(async_rpc=async_rpc, emit_ui=emit_ui)
+        if emit_log:
+            self.app.append_mirror_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] ⏹️ Đã dừng Auto Double Goer.")
+        return was_active
 
     def start_mirror_turbo_sniping(
         self,
@@ -6051,19 +6086,44 @@ class SlotController:
         self.mirror_snipe_thread.start()
         return True
 
-    def stop_mirror_turbo_sniping(self):
-        """Dừng chế độ Turbo Sniping."""
-        if self.mirror_sniping:
-            self.mirror_sniping = False
-            eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if MegDirectEngine else None)
+    def stop_mirror_turbo_sniping(self, async_rpc: bool = True, emit_log: bool = True, emit_ui: bool = True) -> bool:
+        """Dừng chế độ Turbo Sniping (non-blocking, không làm đơ UI)."""
+        was_sniping = bool(getattr(self, "mirror_sniping", False))
+        if not was_sniping:
+            return False
+        self.mirror_sniping = False
+        pid = self.assigned_pid
+        cached_eng = self.engine
+
+        def _stop_turbo_rpc():
+            eng = cached_eng
+            if eng is None and MegDirectEngine and pid:
+                try:
+                    eng = MegDirectEngine.get_engine(pid)
+                except Exception:
+                    eng = None
             if eng and hasattr(eng, "stop_native_mirror_turbo"):
                 try:
                     eng.stop_native_mirror_turbo()
                 except Exception:
                     pass
-            self.app.update_mirror_slot_ui_state(self.slot_idx, is_running=False)
-            self.app.update_mirror_slot_status(self.slot_idx, "Đã dừng")
+
+        if pid or cached_eng:
+            if async_rpc:
+                threading.Thread(
+                    target=_stop_turbo_rpc,
+                    name=f"Slot{self.slot_idx:02d}_MirrorTurboStopRPC",
+                    daemon=True,
+                ).start()
+            else:
+                _stop_turbo_rpc()
+
+        if emit_ui:
+            self.app.after(0, lambda s=self.slot_idx: self.app.update_mirror_slot_ui_state(s, is_running=False))
+            self.app.after(0, lambda s=self.slot_idx: self.app.update_mirror_slot_status(s, "Đã dừng", text_color="#94a3b8"))
+        if emit_log:
             self.app.append_mirror_log(f"[Slot {self.slot_idx:02d} - {self.char_name}] ⏹️ Đã dừng Turbo Sniping.")
+        return True
 
 
 # ==============================================================================
@@ -6561,15 +6621,82 @@ class DashboardHeadlessMixin:
         threading.Thread(target=_clicker, name="MirrorClickAllNPC", daemon=True).start()
 
     def stop_all_mirror_auto(self):
-        """Dừng Auto Double Goer & Turbo Sniping trên các tài khoản và khóa lượt cướp của đợt hiện tại (chờ đợt kế tiếp)."""
+        """Dừng Auto Double Goer & Turbo Sniping trên toàn bộ tài khoản (<1ms trên UI thread, bắn RPC dừng song song ở nền)."""
         ev_key = self._get_current_or_upcoming_mirror_event_key() if hasattr(self, "_get_current_or_upcoming_mirror_event_key") else None
         if ev_key:
             self._last_mirror_event_snipe_key = ev_key
             self._last_mirror_prefire_key = ev_key.replace("_event", "_prefire")
+
+        active_slots = []
+        rpc_targets = []
         for ctrl in self.controllers:
-            ctrl.stop_mirror_auto()
-            ctrl.stop_mirror_turbo_sniping()
-        self.append_mirror_log("⏹️ Đã dừng Auto Mirror & Turbo Sniping (không cướp lại trong đợt này, chờ đợt sự kiện tiếp theo).")
+            was_active = bool(
+                getattr(ctrl, "mirror_running", False)
+                or getattr(ctrl, "mirror_sniping", False)
+                or getattr(ctrl, "_mirror_dungeon_running", False)
+            )
+            ctrl.mirror_running = False
+            ctrl.mirror_sniping = False
+            ctrl._mirror_dungeon_running = False
+            if was_active:
+                active_slots.append(ctrl.slot_idx)
+            # Chỉ gửi RPC dừng cho các slot đang chạy Mirror hoặc slot Mirror có engine sẵn (bỏ qua slot trống/chưa kết nối)
+            if was_active or (getattr(ctrl, "mirror_enabled", True) and (ctrl.engine is not None or ctrl.assigned_pid)):
+                rpc_targets.append((ctrl.slot_idx, ctrl.assigned_pid, ctrl.engine, was_active))
+
+        # Gửi lệnh dừng native turbo & auto_move SONG SONG trên các luồng nền — tuyệt đối không chặn Qt Main Thread!
+        def _stop_one_engine(slot_idx, pid, cached_eng, was_active):
+            eng = cached_eng
+            if eng is None and MegDirectEngine and pid:
+                try:
+                    eng = MegDirectEngine.get_engine(pid)
+                except Exception:
+                    eng = None
+            if not eng or not getattr(eng, "is_ready", False):
+                return
+            try:
+                if hasattr(eng, "stop_native_mirror_turbo"):
+                    eng.stop_native_mirror_turbo()
+            except Exception:
+                pass
+            if was_active:
+                try:
+                    if hasattr(eng, "stop_auto_move"):
+                        eng.stop_auto_move()
+                except Exception:
+                    pass
+
+        for s_idx, pid, cached_eng, was_active in rpc_targets:
+            threading.Thread(
+                target=_stop_one_engine,
+                args=(s_idx, pid, cached_eng, was_active),
+                name=f"Slot{s_idx:02d}_MirrorStopAllRPC",
+                daemon=True,
+            ).start()
+
+        # Cập nhật UI GỘP 1 LẦN DUY NHẤT thay vì spam N lần refresh_rows() + N dòng log!
+        mv = getattr(self, "mirror_view", None)
+        if mv is not None:
+            def _refresh_once(slots=list(active_slots)):
+                for s_i in slots:
+                    try:
+                        mv.set_slot_status(s_i, "Đã dừng", "#94a3b8")
+                    except Exception:
+                        pass
+                try:
+                    mv.refresh_rows()
+                except Exception:
+                    pass
+            self.after(0, _refresh_once)
+        else:
+            for s_i in active_slots:
+                self.after(0, lambda s=s_i: self.update_mirror_slot_ui_state(s, is_running=False))
+                self.after(0, lambda s=s_i: self.update_mirror_slot_status(s, "Đã dừng", text_color="#94a3b8"))
+
+        cnt_txt = f" ({len(active_slots)} slot đang chạy)" if active_slots else ""
+        self.append_mirror_log(
+            f"⏹️ Đã dừng Auto Mirror & Turbo Sniping{cnt_txt} (không cướp lại trong đợt này, chờ đợt sự kiện tiếp theo)."
+        )
 
     def prepare_all_mirror_event(self):
         """Kích hoạt giai đoạn chuẩn bị trước 5 phút cho các tài khoản ĐÃ TÍCH CHỌN."""
