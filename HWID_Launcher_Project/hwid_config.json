@@ -1,10 +1,52 @@
 {
-  "tool_path": "C:/Users/donpv/Desktop/meg/HWID_Launcher_Project/bin/HWIDTool.exe",
+  "tool_path": "C:\\Users\\donpv\\OneDrive\\Desktop\\meg\\HWID_Launcher_Project\\bin\\HWIDTool.exe",
   "exe_path": "C:/Users/donpv/AppData/Local/Programs/MEGAMU/bin/MEGAMU.exe",
-  "dll_path": "C:\\Users\\donpv\\Desktop\\meg\\HWID_Launcher_Project\\bin\\HWIDTool_x64.dll",
+  "dll_path": "C:\\Users\\donpv\\OneDrive\\Desktop\\meg\\HWID_Launcher_Project\\bin\\HWIDTool_x64.dll",
   "wait_ms": 200,
   "target_proc_name": "",
   "bypass_mutex": true,
+  "auto_login_enabled": true,
+  "auto_spot_enabled": true,
+  "spot_map": "arena",
+  "spot_x": 125,
+  "spot_y": 125,
+  "spot_auto_helper": true,
+  "spot_auto_offattack": true,
+  "spot_offattack_delay_sec": 57,
+  "spot_throttle_fps": true,
+  "spot_target_fps": 15,
+  "spot_cycle_enabled": true,
+  "spot_cycle_minutes": 1,
+  "spot_profiles": {
+    "Arena Mặc định": {
+      "map": "arena",
+      "x": 125,
+      "y": 125,
+      "auto_helper": true,
+      "auto_offattack": true,
+      "throttle_fps": true,
+      "target_fps": 15
+    },
+    "aaaa": {
+      "map": "arena",
+      "x": 125,
+      "y": 125,
+      "auto_helper": true,
+      "auto_offattack": true,
+      "throttle_fps": true,
+      "target_fps": 15
+    }
+  },
+  "slot_spots": {
+    "Slot_01": {
+      "spot_mode": "none",
+      "spot_profile": "Arena Mặc định",
+      "spot_map": "",
+      "offattack_delay_sec": -1,
+      "cycle_minutes": 0
+    }
+  },
+  "slot_accounts": {},
   "slots": [
     "Slot_01",
     "Slot_02",
@@ -12,6 +54,8 @@
     "Slot_04",
     "Slot_05",
     "Slot_06",
-    "Slot_07"
+    "Slot_07",
+    "Slot_08",
+    "Slot_09"
   ]
 }
