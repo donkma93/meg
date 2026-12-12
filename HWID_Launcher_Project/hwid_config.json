@@ -12,11 +12,14 @@
   "spot_y": 125,
   "spot_auto_helper": true,
   "spot_auto_offattack": true,
+  "spot_close_on_offattack": true,
   "spot_offattack_delay_sec": 57,
   "spot_throttle_fps": true,
   "spot_target_fps": 15,
   "spot_cycle_enabled": true,
   "spot_cycle_minutes": 1,
+  "spot_auto_pk_report": true,
+  "spot_pk_report_town": "auto",
   "spot_profiles": {
     "Arena Mặc định": {
       "map": "arena",
@@ -46,7 +49,9 @@
       "cycle_minutes": 0
     }
   },
-  "slot_accounts": {},
+  "slot_accounts": {
+    "Slot_01": "thaibinh1"
+  },
   "slots": [
     "Slot_01",
     "Slot_02",
