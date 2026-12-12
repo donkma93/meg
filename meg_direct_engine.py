@@ -5321,421 +5321,529 @@ try {
                     } catch (eMCHGU) {}
                 }
 
-                if (pendingAutoLogin === null) return;
-                try {
-                    var pal = pendingAutoLogin;
-                    if (!pal || pal.done) return;
-
-                    pal.frames++;
-
-                    // 1. Kiểm tra SceneHandler.Type (0: None/Loading, 1: Preview, 2: Login, 3: Lobby, 4: Playing)
-                    var sceneType = -1;
-                    if (nativeGetSceneHandler !== null) {
-                        try {
-                            var sh = nativeGetSceneHandler();
-                            if (!sh.isNull()) {
-                                sceneType = sh.add(0x20).readS32();
-                            }
-                        } catch (eSH) {}
-                    }
-
-                    // Nếu game đang ở giai đoạn Load Scene/Splash (0 hoặc 1): Đợi game nạp xong
-                    if (sceneType < 2) {
-                        autoLoginLastStatus = { done: false, submitted: false, stage: "game_loading_scene", scene: sceneType, frames: pal.frames, account: pal.account };
-                        if (pal.frames % 60 === 0) {
-                            send({ type: "autologin_status", ok: false, stage: "game_loading_scene", scene: sceneType, frames: pal.frames, account: pal.account });
-                        }
-                        if (pal.frames > 3600) { // 60s timeout
-                            autoLoginLastStatus = { done: true, submitted: false, stage: "timeout_loading", account: pal.account };
-                            send({ type: "autologin_status", ok: false, stage: "timeout_loading", account: pal.account });
-                            pendingAutoLogin = null;
-                        }
-                        return;
-                    }
-
-                    // Scene 4 (Playing): ĐÃ VÀO THẾ GIỚI GAME!
-                    if (sceneType === 4) {
-                        pal.done = true;
-                        pal.submitted = true;
-                        autoLoginLastStatus = { done: true, submitted: true, stage: "in_game_world", scene: sceneType, account: pal.account, character: pal.character };
-                        send({ type: "autologin_status", ok: true, stage: "in_game_world", scene: sceneType, account: pal.account, character: pal.character });
-                        pendingAutoLogin = null;
-                        return;
-                    }
-
-                    // Scene 3 (Character Lobby): ĐANG Ở MÀN HÌNH CHỌN NHÂN VẬT -> ĐỌC DANH SÁCH & VÀO THẲNG NHÂN VẬT
-                    if (sceneType === 3) {
-                        pal.inLobbyFrames = (pal.inLobbyFrames || 0) + 1;
-                        var foundChars = [];
-                        var uAcc = null;
-                        if (nativeGetUserAccount !== null) {
-                            try { uAcc = nativeGetUserAccount(); } catch (eGUA) {}
-                        }
-
-                        if (uAcc !== null && !uAcc.isNull()) {
-                            try {
-                                var info = uAcc.add(0x20).readPointer();
-                                if (!info.isNull()) {
-                                    var charsList = info.add(0x30).readPointer();
-                                    if (!charsList.isNull()) {
-                                        var count = charsList.add(0x18).readS32();
-                                        if (count > 0) {
-                                            var itemsArr = charsList.add(0x10).readPointer();
-                                            if (!itemsArr.isNull()) {
-                                                for (var cIdx = 0; cIdx < count; cIdx++) {
-                                                    var cInfo = itemsArr.add(0x20 + cIdx * 8).readPointer();
-                                                    if (!cInfo.isNull()) {
-                                                        var sNum = cInfo.add(0x18).readS32();
-                                                        var nPtr = cInfo.add(0x20).readPointer();
-                                                        var cName = "";
-                                                        if (!nPtr.isNull()) {
-                                                            var nLen = nPtr.add(0x10).readS32();
-                                                            if (nLen > 0) {
-                                                                cName = nPtr.add(0x14).readUtf16String(nLen);
-                                                            }
-                                                        }
-                                                        var cLvl = cInfo.add(0x28).readS32();
-                                                        var cCls = cInfo.add(0x30).readS32();
-                                                        if (cName) {
-                                                            foundChars.push({ slot: sNum, name: cName, level: cLvl, classCode: cCls, namePtr: nPtr });
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } catch (eReadChars) {}
-                        }
-
-                        // Nếu danh sách nhân vật chưa load xong từ GameServer (count == 0): đợi thêm
-                        if (foundChars.length === 0) {
-                            if (pal.inLobbyFrames % 30 === 0) {
-                                send({ type: "autologin_status", ok: false, stage: "waiting_character_list", scene: 3, account: pal.account });
-                            }
-                            return;
-                        }
-
-                        // Báo cáo danh sách nhân vật đọc được về Python
-                        if (!pal.charsReported) {
-                            pal.charsReported = true;
-                            send({
-                                type: "autologin_characters_found",
-                                account: pal.account,
-                                characters: foundChars.map(function(c) { return { slot: c.slot, name: c.name, level: c.level, classCode: c.classCode }; })
-                            });
-                        }
-
-                        // Lựa chọn nhân vật mục tiêu:
-                        var targetEntry = null;
-                        var reqChar = (pal.character || "").trim().toLowerCase();
-                        if (reqChar && reqChar !== "(mặc định)") {
-                            for (var k = 0; k < foundChars.length; k++) {
-                                if (foundChars[k].name.toLowerCase() === reqChar) {
-                                    targetEntry = foundChars[k];
-                                    break;
-                                }
-                            }
-                        }
-                        if (!targetEntry && foundChars.length > 0) {
-                            targetEntry = foundChars[0];
-                        }
-
-                        // Gửi gói tin chọn nhân vật & vào thẳng game (gửi lại mỗi 20 frames nếu chưa vào Scene 4)
-                        if (targetEntry && (!pal.charSelected || pal.inLobbyFrames % 20 === 0)) {
-                            pal.charSelected = true;
-                            pal.selectedCharName = targetEntry.name;
-                            try {
-                                var accStr = il2cpp_string_new(Memory.allocUtf8String(pal.account));
-                                var chrStr = targetEntry.namePtr ? targetEntry.namePtr : il2cpp_string_new(Memory.allocUtf8String(targetEntry.name));
-
-                                if (nativeAutoSelectCharacter !== null && nativeGetAutoLogin !== null) {
-                                    var al = nativeGetAutoLogin();
-                                    if (!al.isNull()) {
-                                        nativeAutoSelectCharacter(al, accStr, chrStr);
-                                    }
-                                }
-
-                                if (nativeUnitSelectCharacter !== null) {
-                                    nativeUnitSelectCharacter(targetEntry.slot, chrStr);
-                                }
-
-                                if (typeof nativeUnitEntryCharacter !== 'undefined' && nativeUnitEntryCharacter !== null) {
-                                    nativeUnitEntryCharacter(targetEntry.slot, chrStr);
-                                }
-                            } catch (eSel) {}
-
-                            autoLoginLastStatus = {
-                                done: false,
-                                submitted: true,
-                                stage: "selected_character",
-                                scene: 3,
-                                account: pal.account,
-                                character: targetEntry.name,
-                                slot: targetEntry.slot
-                            };
-                            send({
-                                type: "autologin_status",
-                                ok: true,
-                                stage: "selected_character",
-                                scene: 3,
-                                account: pal.account,
-                                character: targetEntry.name,
-                                slot: targetEntry.slot
-                            });
-                        }
-                        return;
-                    }
-
-                    // Scene 2 (Login screen - MLoginUI):
-                    // Đảm bảo AutoLogin KHÔNG ở trạng thái QuickSwitch (QuickSwitchServerValue phải bằng -1)
-                    if (!pal.configured) {
-                        pal.configured = true;
-                        var al = null;
-                        if (nativeGetAutoLogin !== null) {
-                            try { al = nativeGetAutoLogin(); } catch (eG) {}
-                        }
-                        if (al !== null && !al.isNull()) {
-                            try {
-                                al.add(0x20).writeU8(0);
-                                al.add(0x21).writeU8(0);
-                                al.add(0x22).writeU8(0);
-                                al.add(0x23).writeU8(0);
-                                al.add(0x24).writeS32(-1); // QUAN TRỌNG: -1 để MLoginUI không bị ép vào State 1 (Loading)
-                                al.add(0x28).writePointer(ptr(0));
-                                al.add(0x30).writePointer(ptr(0));
-                            } catch (eAL) {}
-                        }
-                    }
-
-                    // Tìm MLoginUI.Instance thông qua nativeRuntimeClassInit an toàn tuyệt đối
-                    var mLoginInst = null;
-                    try {
-                        var mTypeOff = off('__MLOGIN_UI_TYPE_INFO__');
-                        if (!mTypeOff.isNull()) {
-                            var klass = null;
-                            if (nativeRuntimeClassInit !== null) {
-                                klass = nativeRuntimeClassInit(baseAddr.add(mTypeOff));
-                            } else {
-                                klass = baseAddr.add(mTypeOff).readPointer();
-                            }
-                            if (klass !== null && !klass.isNull()) {
-                                var sf = klass.add(0xB8).readPointer();
-                                if (!sf.isNull()) {
-                                    mLoginInst = sf.readPointer();
-                                }
-                            }
-                        }
-                    } catch (eType) {}
-
-                    if (mLoginInst === null || mLoginInst.isNull()) {
-                        return;
-                    }
-
-                    // Đọc CurrentState của MLoginUI (offset 0x24):
-                    // 0: None, 1: Loading, 2: Login, 3: ServerList, 4: LoginForm, 5: AccountList, 6: OAuthLoading, 7: OAuthList
-                    var currState = -1;
-                    try {
-                        currState = mLoginInst.add(0x24).readS32();
-                    } catch (eCS) {}
-
-                    // Kiểm tra và tự động đóng modal cảnh báo (nếu có dialog HelperUI như "No access" / "Your account does not have permission")
-                    try {
-                        if (nativeGetHelperUI !== null) {
-                            var helper = nativeGetHelperUI();
-                            if (helper !== null && !helper.isNull()) {
-                                var curDialog = helper.add(0x78).readPointer();
-                                if (!curDialog.isNull()) {
-                                    var okBtn = curDialog.add(0x40).readPointer();
-                                    if (!okBtn.isNull() && nativeUnityEvent_Invoke !== null) {
-                                        var onClick = okBtn.add(0x100).readPointer();
-                                        if (!onClick.isNull()) {
-                                            nativeUnityEvent_Invoke(onClick);
-                                            send({ type: "log", msg: "Phát hiện hộp thoại thông báo game (Quyền phòng / Thông báo). Đã tự động nhấn OK." });
-                                        }
-                                    }
-                                    // Nếu vừa bị từ chối quyền vào phòng (No access): tự động hạ về Server 1 (Free / Public) và cho phép kết nối lại!
-                                    if (pal.server && pal.server !== 1) {
-                                        send({ type: "log", msg: "Tài khoản không có quyền vào Server " + pal.server + ". Đang tự động chuyển hướng kết nối sang Server 1 (Public Free)..." });
-                                        pal.server = 1;
-                                        pal.serverConnected = false;
-                                        try {
-                                            if (nativeMLoginSetState !== null) {
-                                                nativeMLoginSetState(mLoginInst, 3);
-                                            }
-                                        } catch (eSt3) {}
-                                    }
-                                }
-                            }
-                        }
-                    } catch (eDlg) {}
-
-                    // Nếu game đang ở State 1 (Loading) hoặc 0 (None):
-                    // Game đang tải tài nguyên / kết nối web API ban đầu -> KIÊN NHẪN ĐỢI
-                    if (currState <= 1) {
-                        autoLoginLastStatus = { done: false, submitted: pal.submitted, stage: "waiting_login_ui", state: currState, frames: pal.frames, account: pal.account };
-                        if (pal.frames % 60 === 0) {
-                            send({ type: "autologin_status", ok: false, stage: "waiting_login_ui", state: currState, frames: pal.frames, account: pal.account });
-                        }
-                        // Nếu bị kẹt ở Loading State 1 quá 180 frames (3s) sau khi đã cố kết nối server, đưa về ServerList (State 3) để thử lại
-                        if (pal.serverConnected && pal.frames > 180 && currState === 1) {
-                            try {
-                                if (nativeMLoginSetState !== null) {
-                                    nativeMLoginSetState(mLoginInst, 3);
-                                    pal.serverConnected = false;
-                                }
-                            } catch (eUnstick) {}
-                        }
-                        return;
-                    }
-
-                    // Nếu game ở trạng thái ServerList (State 3): Tự động chọn server mục tiêu (mặc định Server 1 cho mọi tài khoản)
-                    if (currState === 3 && !pal.serverConnected) {
-                        pal.serverConnected = true;
-                        var targetSrv = (pal.server && parseInt(pal.server) >= 1) ? parseInt(pal.server) : 1;
-                        try {
-                            if (nativeConnectServerSelect !== null) {
-                                nativeConnectServerSelect(targetSrv);
-                            } else if (nativeGetCSConnection !== null && nativeCSConnect !== null) {
-                                var cs = nativeGetCSConnection();
-                                if (!cs.isNull()) {
-                                    nativeCSConnect(cs, targetSrv);
-                                }
-                            }
-                            if (nativeMLoginSetState !== null) {
-                                nativeMLoginSetState(mLoginInst, 1);
-                            }
-                        } catch (eSrv) {}
-                        autoLoginLastStatus = { done: false, submitted: true, stage: "connecting_server", server: targetSrv, account: pal.account };
-                        send({ type: "autologin_status", ok: true, stage: "connecting_server", server: targetSrv, account: pal.account });
-                        return;
-                    }
-
-                    // Khi game đã nạp xong (currState >= 2) và chưa submit:
-                    if (!pal.submitted) {
-                        var accStr = il2cpp_string_new(Memory.allocUtf8String(pal.account));
-
-                        // 1. Trường hợp có Mật khẩu: Đăng nhập bằng WebAPI Form Submit và UI Automation
-                        if (pal.password && (nativeMLoginSubmit !== null || nativeUnityEvent_Invoke !== null)) {
-                            // Đảm bảo UI chuyển sang LoginForm panel (State 4)
-                            if (currState !== 4) {
-                                try {
-                                    if (nativeMLoginSetState !== null) {
-                                        nativeMLoginSetState(mLoginInst, 4);
-                                    }
-                                } catch (eSt4) {}
-                                return; // Chờ 1 frame để Unity kích hoạt Panel và các InputField
-                            }
-
-                            var pwdStr = il2cpp_string_new(Memory.allocUtf8String(pal.password));
-                            var uInput = ptr(0);
-                            var pInput = ptr(0);
-                            try {
-                                uInput = mLoginInst.add(0x98).readPointer();
-                                pInput = mLoginInst.add(0xA0).readPointer();
-                            } catch (eInp) {}
-
-                            // Nếu các ô InputField chưa sẵn sàng thì đợi frame sau
-                            if (uInput.isNull() || pInput.isNull()) {
-                                return;
-                            }
-
-                            pal.submitted = true;
-
-                            // Điền text vào InputField và tick nhớ mật khẩu
-                            try {
-                                if (nativeInputField_set_text !== null) {
-                                    nativeInputField_set_text(uInput, accStr);
-                                    nativeInputField_set_text(pInput, pwdStr);
-                                }
-                                uInput.add(0x180).writePointer(accStr);
-                                pInput.add(0x180).writePointer(pwdStr);
-
-                                var remToggle = mLoginInst.add(0xA8).readPointer();
-                                if (!remToggle.isNull()) {
-                                    remToggle.add(0x120).writeU8(1);
-                                }
-                            } catch (eFill) {}
-
-                            // Kích hoạt Event Enter Button hoặc gọi direct native submit
-                            var clickedEnter = false;
-                            try {
-                                var enterBtn = mLoginInst.add(0xB0).readPointer();
-                                if (!enterBtn.isNull() && nativeUnityEvent_Invoke !== null) {
-                                    var onClick = enterBtn.add(0x100).readPointer();
-                                    if (!onClick.isNull()) {
-                                        nativeUnityEvent_Invoke(onClick);
-                                        clickedEnter = true;
-                                    }
-                                }
-                            } catch (eBtn) {}
-
-                            if (!clickedEnter && nativeMLoginSubmit !== null) {
-                                try {
-                                    nativeMLoginSubmit(mLoginInst, accStr, pwdStr, 1);
-                                } catch (eSub) {}
-                            }
-
-                            autoLoginLastStatus = { done: false, submitted: true, stage: "submitted_password", account: pal.account };
-                            send({ type: "autologin_status", ok: true, stage: "submitted_password", account: pal.account });
-                            return;
-                        }
-                        // 2. Trường hợp Đăng nhập bằng Token Registry hoặc Tài khoản đã lưu
-                        else if (pal.token && pal.token.length > 0) {
-                            pal.submitted = true;
-                            var tokenStr = il2cpp_string_new(Memory.allocUtf8String(pal.token));
-
-                            if (nativeGetUserAccount !== null) {
-                                try {
-                                    var uAcc = nativeGetUserAccount();
-                                    if (!uAcc.isNull()) {
-                                        if (nativeUserAccountSetUsername !== null) {
-                                            nativeUserAccountSetUsername(uAcc, accStr, 1);
-                                        }
-                                        if (nativeUserAccountSetToken !== null) {
-                                            nativeUserAccountSetToken(uAcc, tokenStr);
-                                        }
-                                    }
-                                } catch (eUA) {}
-                            }
-
-                            try {
-                                mLoginInst.add(0x2C).writeU8(1);
-                                if (nativeMLoginSetState !== null) {
-                                    nativeMLoginSetState(mLoginInst, 1);
-                                }
-                            } catch (eSt) {}
-
-                            if (nativeGetCSConnection !== null && nativeCSConnect !== null) {
-                                try {
-                                    var cs = nativeGetCSConnection();
-                                    if (!cs.isNull()) {
-                                        var targetSrv = (pal.server && parseInt(pal.server) >= 1) ? parseInt(pal.server) : 1;
-                                        nativeCSConnect(cs, targetSrv);
-                                    }
-                                } catch (eCS) {}
-                            }
-
-                            autoLoginLastStatus = { done: false, submitted: true, stage: "submitted_token", account: pal.account };
-                            send({ type: "autologin_status", ok: true, stage: "submitted_token", account: pal.account });
-                            return;
-                        }
-                        // 3. Nếu không có password và không có token: Không làm treo UI, báo thiếu thông tin
-                        else {
-                            pal.submitted = true;
-                            autoLoginLastStatus = { done: true, submitted: false, stage: "need_credentials", account: pal.account, err: "Chưa cấu hình mật khẩu hoặc token registry" };
-                            send({ type: "autologin_status", ok: false, stage: "need_credentials", account: pal.account });
-                            pendingAutoLogin = null;
-                            return;
-                        }
-                    }
-                } catch (eGU) {
-                    send({ type: "log", msg: "Error in gameUpdateHook: " + eGU });
+                if (pendingAutoLogin !== null) {
+                    tickAutoLoginStep("game_update");
                 }
             }
         });
     }
 } catch (eHookGU) {}
+
+var mloginUpdateHook = null;
+var lastMLoginUIInst = null;
+var _autoLoginLastTickMs = 0;
+
+function tickAutoLoginStep(sourceTag) {
+    if (pendingAutoLogin === null || shuttingDown) return;
+    var nowTick = Date.now();
+    if (nowTick - _autoLoginLastTickMs < 15) return;
+    _autoLoginLastTickMs = nowTick;
+
+    try {
+        var pal = pendingAutoLogin;
+        if (!pal || pal.done) return;
+
+        pal.frames++;
+        var _diag = function(key, text) {
+            if (pal._lastDiagKey !== key || (pal.frames % 180 === 0)) {
+                pal._lastDiagKey = key;
+                send({ type: "log", msg: "[AutoLogin][" + sourceTag + "] " + text });
+            }
+        };
+
+        // 1. Kiểm tra SceneHandler.Type (0: None/Loading, 1: Preview, 2: Login, 3: Lobby, 4: Playing)
+        var sceneType = -1;
+        if (nativeGetSceneHandler !== null) {
+            try {
+                var sh = nativeGetSceneHandler();
+                if (!sh.isNull()) {
+                    sceneType = sh.add(0x20).readS32();
+                }
+            } catch (eSH) {}
+        }
+
+        // Nếu game đang ở giai đoạn Load Scene/Splash (0 hoặc 1): Đợi game nạp xong
+        if (sceneType < 2) {
+            _diag("scene_" + sceneType, "scene=" + sceneType + " đang tải màn hình (frame=" + pal.frames + ")");
+            autoLoginLastStatus = { done: false, submitted: false, stage: "game_loading_scene", scene: sceneType, frames: pal.frames, account: pal.account };
+            if (pal.frames % 60 === 0) {
+                send({ type: "autologin_status", ok: false, stage: "game_loading_scene", scene: sceneType, frames: pal.frames, account: pal.account });
+            }
+            if (pal.frames > 3600) { // 60s timeout
+                autoLoginLastStatus = { done: true, submitted: false, stage: "timeout_loading", account: pal.account };
+                send({ type: "autologin_status", ok: false, stage: "timeout_loading", account: pal.account });
+                pendingAutoLogin = null;
+            }
+            return;
+        }
+
+        // Scene 4 (Playing): ĐÃ VÀO THẾ GIỚI GAME!
+        if (sceneType === 4) {
+            _diag("in_world", "scene=4 đã vào thế giới game ('" + (pal.selectedCharName || pal.character || "") + "')");
+            pal.done = true;
+            pal.submitted = true;
+            autoLoginLastStatus = { done: true, submitted: true, stage: "in_game_world", scene: sceneType, account: pal.account, character: pal.character };
+            send({ type: "autologin_status", ok: true, stage: "in_game_world", scene: sceneType, account: pal.account, character: pal.character });
+            pendingAutoLogin = null;
+            return;
+        }
+
+        // Scene 3 (Character Lobby): ĐANG Ở MÀN HÌNH CHỌN NHÂN VẬT -> ĐỌC DANH SÁCH & VÀO THẲNG NHÂN VẬT
+        if (sceneType === 3) {
+            pal.inLobbyFrames = (pal.inLobbyFrames || 0) + 1;
+            var foundChars = [];
+            var uAcc = null;
+            if (nativeGetUserAccount !== null) {
+                try { uAcc = nativeGetUserAccount(); } catch (eGUA) {}
+            }
+
+            if (uAcc !== null && !uAcc.isNull()) {
+                try {
+                    var info = uAcc.add(0x20).readPointer();
+                    if (!info.isNull()) {
+                        var charsList = info.add(0x30).readPointer();
+                        if (!charsList.isNull()) {
+                            var count = charsList.add(0x18).readS32();
+                            if (count > 0) {
+                                var itemsArr = charsList.add(0x10).readPointer();
+                                if (!itemsArr.isNull()) {
+                                    for (var cIdx = 0; cIdx < count; cIdx++) {
+                                        var cInfo = itemsArr.add(0x20 + cIdx * 8).readPointer();
+                                        if (!cInfo.isNull()) {
+                                            var sNum = cInfo.add(0x18).readS32();
+                                            var nPtr = cInfo.add(0x20).readPointer();
+                                            var cName = "";
+                                            if (!nPtr.isNull()) {
+                                                var nLen = nPtr.add(0x10).readS32();
+                                                if (nLen > 0) {
+                                                    cName = nPtr.add(0x14).readUtf16String(nLen);
+                                                }
+                                            }
+                                            var cLvl = cInfo.add(0x28).readS32();
+                                            var cCls = cInfo.add(0x30).readS32();
+                                            if (cName) {
+                                                foundChars.push({ slot: sNum, name: cName, level: cLvl, classCode: cCls, namePtr: nPtr });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (eReadChars) {}
+            }
+
+            if (foundChars.length === 0) {
+                _diag("lobby_wait", "scene=3 đang đợi danh sách nhân vật (uAcc=" + (uAcc ? uAcc.toString() : "null") + ")");
+                if (pal.inLobbyFrames % 30 === 0) {
+                    send({ type: "autologin_status", ok: false, stage: "waiting_character_list", scene: 3, account: pal.account });
+                }
+                return;
+            }
+
+            if (!pal.charsReported) {
+                pal.charsReported = true;
+                send({
+                    type: "autologin_characters_found",
+                    account: pal.account,
+                    characters: foundChars.map(function(c) { return { slot: c.slot, name: c.name, level: c.level, classCode: c.classCode }; })
+                });
+            }
+
+            var targetEntry = null;
+            var reqChar = (pal.character || "").trim().toLowerCase();
+            if (reqChar && reqChar !== "(mặc định)") {
+                for (var k = 0; k < foundChars.length; k++) {
+                    if (foundChars[k].name.toLowerCase() === reqChar) {
+                        targetEntry = foundChars[k];
+                        break;
+                    }
+                }
+            }
+            if (!targetEntry && foundChars.length > 0) {
+                targetEntry = foundChars[0];
+            }
+
+            if (targetEntry && (!pal.charSelected || pal.inLobbyFrames % 20 === 0)) {
+                pal.charSelected = true;
+                pal.selectedCharName = targetEntry.name;
+                _diag("sel_char_" + targetEntry.slot, "scene=3 chọn nhân vật '" + targetEntry.name + "' (slot=" + targetEntry.slot + ")");
+                try {
+                    var accStr = il2cpp_string_new(Memory.allocUtf8String(pal.account));
+                    var chrStr = targetEntry.namePtr ? targetEntry.namePtr : il2cpp_string_new(Memory.allocUtf8String(targetEntry.name));
+
+                    if (nativeAutoSelectCharacter !== null && nativeGetAutoLogin !== null) {
+                        var al = nativeGetAutoLogin();
+                        if (!al.isNull()) {
+                            nativeAutoSelectCharacter(al, accStr, chrStr);
+                        }
+                    }
+
+                    if (nativeUnitSelectCharacter !== null) {
+                        nativeUnitSelectCharacter(targetEntry.slot, chrStr);
+                    }
+
+                    if (typeof nativeUnitEntryCharacter !== 'undefined' && nativeUnitEntryCharacter !== null) {
+                        nativeUnitEntryCharacter(targetEntry.slot, chrStr);
+                    }
+                } catch (eSel) {
+                    send({ type: "log", msg: "[AutoLogin] Lỗi chọn nhân vật: " + eSel });
+                }
+
+                autoLoginLastStatus = {
+                    done: false,
+                    submitted: true,
+                    stage: "selected_character",
+                    scene: 3,
+                    account: pal.account,
+                    character: targetEntry.name,
+                    slot: targetEntry.slot
+                };
+                send({
+                    type: "autologin_status",
+                    ok: true,
+                    stage: "selected_character",
+                    scene: 3,
+                    account: pal.account,
+                    character: targetEntry.name,
+                    slot: targetEntry.slot
+                });
+            }
+            return;
+        }
+
+        // Scene 2 (Login screen - MLoginUI):
+        if (!pal.configured) {
+            pal.configured = true;
+            var al = null;
+            if (nativeGetAutoLogin !== null) {
+                try { al = nativeGetAutoLogin(); } catch (eG) {}
+            }
+            if (al !== null && !al.isNull()) {
+                try {
+                    al.add(0x20).writeU8(0);
+                    al.add(0x21).writeU8(0);
+                    al.add(0x22).writeU8(0);
+                    al.add(0x23).writeU8(0);
+                    al.add(0x24).writeS32(-1);
+                    al.add(0x28).writePointer(ptr(0));
+                    al.add(0x30).writePointer(ptr(0));
+                } catch (eAL) {}
+            }
+        }
+
+        // Ưu tiên MLoginUI Instance bắt trực tiếp từ MLoginUI.Update(this), fallback sang TypeInfo
+        var mLoginInst = (lastMLoginUIInst !== null && !lastMLoginUIInst.isNull()) ? lastMLoginUIInst : null;
+        if (mLoginInst === null) {
+            try {
+                var mTypeOff = off('__MLOGIN_UI_TYPE_INFO__');
+                if (!mTypeOff.isNull()) {
+                    var klass = baseAddr.add(mTypeOff).readPointer();
+                    if (klass !== null && !klass.isNull()) {
+                        if (nativeRuntimeClassInit !== null) {
+                            try {
+                                if (klass.add(0xE0).readU32() === 0) {
+                                    nativeRuntimeClassInit(klass);
+                                }
+                            } catch (eInit) {}
+                        }
+                        var sf = klass.add(0xB8).readPointer();
+                        if (!sf.isNull()) {
+                            mLoginInst = sf.readPointer();
+                        }
+                    }
+                }
+            } catch (eType) {}
+        }
+
+        if (mLoginInst === null || mLoginInst.isNull()) {
+            _diag("mlogin_null", "scene=" + sceneType + " chưa tìm thấy MLoginUI.Instance!");
+            return;
+        }
+
+        var currState = -1;
+        try {
+            currState = mLoginInst.add(0x24).readS32();
+        } catch (eCS) {}
+
+        // Kiểm tra và tự động đóng modal cảnh báo (MDialog trong HelperUI.Dialogs ở +0x80)
+        try {
+            if (nativeGetHelperUI !== null) {
+                var helper = nativeGetHelperUI();
+                if (helper !== null && !helper.isNull()) {
+                    var dlgClicked = false;
+                    var dialogsDict = helper.add(0x80).readPointer();
+                    if (dialogsDict !== null && !dialogsDict.isNull()) {
+                        var dEntries = dialogsDict.add(0x18).readPointer();
+                        var dCount = dialogsDict.add(0x20).readS32();
+                        var dLen = (dEntries && !dEntries.isNull()) ? dEntries.add(0x18).readS32() : 0;
+                        var dLimit = (dLen > 0) ? Math.min(dLen, 16) : Math.min(dCount, 16);
+                        for (var dIdx = 0; dIdx < dLimit; dIdx++) {
+                            var dVal = dEntries.add(0x20 + dIdx * 24).add(0x10).readPointer();
+                            if (dVal.isNull()) continue;
+                            var dWin = dVal.add(0x80).readPointer();
+                            if (dWin.isNull() || dWin.add(0x48).readU8() === 0) continue;
+                            var okBtn = dVal.add(0x40).readPointer();
+                            if (!okBtn.isNull() && nativeUnityEvent_Invoke !== null) {
+                                var onClick = okBtn.add(0x100).readPointer();
+                                if (!onClick.isNull()) {
+                                    nativeUnityEvent_Invoke(onClick, ptr(0));
+                                    dlgClicked = true;
+                                    send({ type: "log", msg: "Phát hiện hộp thoại thông báo game (Quyền phòng / Thông báo). Đã tự động nhấn OK." });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (dlgClicked && pal.server && pal.server !== 1) {
+                        send({ type: "log", msg: "Tài khoản không có quyền vào Server " + pal.server + ". Đang tự động chuyển hướng kết nối sang Server 1 (Public Free)..." });
+                        pal.server = 1;
+                        pal.serverConnected = false;
+                        try {
+                            if (nativeMLoginSetState !== null) {
+                                nativeMLoginSetState(mLoginInst, 3);
+                            }
+                        } catch (eSt3) {}
+                    }
+                }
+            }
+        } catch (eDlg) {}
+
+        if (currState <= 1) {
+            _diag("state_" + currState, "scene=" + sceneType + " mLogin=" + mLoginInst + " currState=" + currState + " (Loading)");
+            autoLoginLastStatus = { done: false, submitted: pal.submitted, stage: "waiting_login_ui", state: currState, frames: pal.frames, account: pal.account };
+            if (pal.frames % 60 === 0) {
+                send({ type: "autologin_status", ok: false, stage: "waiting_login_ui", state: currState, frames: pal.frames, account: pal.account });
+            }
+            var waitElapsed = pal.frames - (pal.serverConnectFrame || 0);
+            if (pal.serverConnected && currState === 1 && waitElapsed > 240 && (pal.serverConnectRetries || 0) < 3) {
+                pal.serverConnectRetries = (pal.serverConnectRetries || 0) + 1;
+                try {
+                    if (nativeMLoginSetState !== null) {
+                        nativeMLoginSetState(mLoginInst, 3);
+                        pal.serverConnected = false;
+                    }
+                } catch (eUnstick) {}
+            }
+            return;
+        }
+
+        // State 3 (ServerList): Tra ServerList.List để lấy đúng ServerPacketCode & gọi ConnectServerSelect (C1:F4:03)
+        if (currState === 3 && !pal.serverConnected) {
+            var targetSrv = (pal.server && parseInt(pal.server) >= 1) ? parseInt(pal.server) : 1;
+            var resolvedCode = targetSrv;
+            var listCount = -1;
+            try {
+                var gtiS = off('__GAME_TYPE_INFO__');
+                if (!gtiS.isNull()) {
+                    var gK = baseAddr.add(gtiS).readPointer();
+                    if (!gK.isNull()) {
+                        var gSf = gK.add(0xB8).readPointer();
+                        var gInst = !gSf.isNull() ? gSf.add(0x8).readPointer() : ptr(0);
+                        var srvListObj = !gInst.isNull() ? gInst.add(0xF8).readPointer() : ptr(0);
+                        var listPtr = !srvListObj.isNull() ? srvListObj.add(0x20).readPointer() : ptr(0);
+                        if (!listPtr.isNull()) {
+                            listCount = listPtr.add(0x18).readS32();
+                            var itemsPtr = listPtr.add(0x10).readPointer();
+                            if (listCount > 0 && !itemsPtr.isNull()) {
+                                var firstCode = -1;
+                                var foundMatch = false;
+                                for (var sIdx = 0; sIdx < Math.min(listCount, 64); sIdx++) {
+                                    var sEntry = itemsPtr.add(0x20 + sIdx * 8).readPointer();
+                                    if (sEntry.isNull()) continue;
+                                    var sInfo = sEntry.add(0x10).readPointer();
+                                    if (sInfo.isNull()) continue;
+                                    var pktCode = sInfo.add(0x10).readS32();
+                                    var dispCode = sInfo.add(0x18).readS32();
+                                    if (firstCode < 0) firstCode = pktCode;
+                                    if (dispCode === targetSrv || (dispCode - 400) === targetSrv || pktCode === targetSrv) {
+                                        resolvedCode = pktCode;
+                                        foundMatch = true;
+                                        break;
+                                    }
+                                }
+                                if (!foundMatch && firstCode >= 0 && targetSrv === 1) {
+                                    resolvedCode = firstCode;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (eSL) {}
+
+            if (listCount === 0 && (pal.srvWaitFrames || 0) < 180) {
+                pal.srvWaitFrames = (pal.srvWaitFrames || 0) + 1;
+                _diag("srvlist_empty", "scene=2 currState=3 ServerList rỗng, đang đợi tải (" + pal.srvWaitFrames + ")");
+                return;
+            }
+
+            pal.serverConnected = true;
+            pal.serverConnectFrame = pal.frames;
+            _diag("srv_sel_" + targetSrv, "scene=2 currState=3 chọn Server=" + targetSrv + " (pktCode=" + resolvedCode + ", listCount=" + listCount + ")");
+            try {
+                if (nativeConnectServerSelect !== null) {
+                    nativeConnectServerSelect(resolvedCode);
+                } else if (nativeGetCSConnection !== null && nativeCSConnect !== null) {
+                    var cs = nativeGetCSConnection();
+                    if (!cs.isNull()) {
+                        nativeCSConnect(cs, resolvedCode);
+                    }
+                }
+                if (nativeMLoginSetState !== null) {
+                    nativeMLoginSetState(mLoginInst, 1);
+                }
+            } catch (eSrv) {
+                send({ type: "log", msg: "Lỗi chọn Server " + targetSrv + ": " + eSrv });
+            }
+            autoLoginLastStatus = { done: false, submitted: pal.submitted, stage: "connecting_server", server: targetSrv, code: resolvedCode, account: pal.account };
+            send({ type: "autologin_status", ok: true, stage: "connecting_server", server: targetSrv, code: resolvedCode, account: pal.account });
+            return;
+        }
+
+        if (!pal.submitted) {
+            var accStr = il2cpp_string_new(Memory.allocUtf8String(pal.account));
+
+            if (pal.password && (nativeMLoginSubmit !== null || nativeUnityEvent_Invoke !== null)) {
+                if (currState !== 4) {
+                    _diag("to_form_" + currState, "scene=2 currState=" + currState + " -> chuyển sang LoginForm (4)");
+                    try {
+                        if (nativeMLoginSetState !== null) {
+                            nativeMLoginSetState(mLoginInst, 4);
+                        }
+                    } catch (eSt4) {
+                        send({ type: "log", msg: "Lỗi chuyển State 4: " + eSt4 });
+                    }
+                    return;
+                }
+
+                var pwdStr = il2cpp_string_new(Memory.allocUtf8String(pal.password));
+                var uInput = ptr(0);
+                var pInput = ptr(0);
+                try {
+                    uInput = mLoginInst.add(0x98).readPointer();
+                    pInput = mLoginInst.add(0xA0).readPointer();
+                } catch (eInp) {}
+
+                if (uInput.isNull() || pInput.isNull()) {
+                    _diag("inputs_null", "scene=2 currState=4 uInput=" + uInput + " pInput=" + pInput);
+                    return;
+                }
+
+                pal.submitted = true;
+                _diag("submit_pw", "scene=2 currState=4 điền InputField & submit cho '" + pal.account + "'");
+
+                try {
+                    if (nativeInputField_set_text !== null) {
+                        nativeInputField_set_text(uInput, accStr);
+                        nativeInputField_set_text(pInput, pwdStr);
+                    } else {
+                        uInput.add(0x180).writePointer(accStr);
+                        pInput.add(0x180).writePointer(pwdStr);
+                    }
+
+                    var remToggle = mLoginInst.add(0xA8).readPointer();
+                    if (!remToggle.isNull()) {
+                        remToggle.add(0x120).writeU8(1);
+                    }
+                } catch (eFill) {
+                    send({ type: "log", msg: "Lỗi điền InputField: " + eFill });
+                }
+
+                var clickedEnter = false;
+                try {
+                    var enterBtn = mLoginInst.add(0xB0).readPointer();
+                    if (!enterBtn.isNull() && nativeUnityEvent_Invoke !== null) {
+                        var onClick = enterBtn.add(0x100).readPointer();
+                        if (!onClick.isNull()) {
+                            nativeUnityEvent_Invoke(onClick, ptr(0));
+                            clickedEnter = true;
+                        }
+                    }
+                } catch (eBtn) {
+                    send({ type: "log", msg: "Lỗi nhấn EnterButton: " + eBtn });
+                }
+
+                if (!clickedEnter && nativeMLoginSubmit !== null) {
+                    try {
+                        nativeMLoginSubmit(mLoginInst, accStr, pwdStr, 1);
+                    } catch (eSub) {
+                        send({ type: "log", msg: "Lỗi nativeMLoginSubmit: " + eSub });
+                    }
+                }
+
+                autoLoginLastStatus = { done: false, submitted: true, stage: "submitted_password", account: pal.account };
+                send({ type: "autologin_status", ok: true, stage: "submitted_password", account: pal.account });
+                return;
+            }
+            else if (pal.token && pal.token.length > 0) {
+                pal.submitted = true;
+                _diag("submit_tok", "scene=2 currState=" + currState + " submit bằng Token cho '" + pal.account + "'");
+                var tokenStr = il2cpp_string_new(Memory.allocUtf8String(pal.token));
+
+                if (nativeGetUserAccount !== null) {
+                    try {
+                        var uAcc = nativeGetUserAccount();
+                        if (!uAcc.isNull()) {
+                            if (nativeUserAccountSetUsername !== null) {
+                                nativeUserAccountSetUsername(uAcc, accStr, 1);
+                            }
+                            if (nativeUserAccountSetToken !== null) {
+                                nativeUserAccountSetToken(uAcc, tokenStr);
+                            }
+                        }
+                    } catch (eUA) {}
+                }
+
+                try {
+                    mLoginInst.add(0x2C).writeU8(1);
+                    if (nativeMLoginSetState !== null) {
+                        nativeMLoginSetState(mLoginInst, 1);
+                    }
+                } catch (eSt) {}
+
+                if (nativeGetCSConnection !== null && nativeCSConnect !== null) {
+                    try {
+                        var cs = nativeGetCSConnection();
+                        if (!cs.isNull()) {
+                            var targetSrv = (pal.server && parseInt(pal.server) >= 1) ? parseInt(pal.server) : 1;
+                            nativeCSConnect(cs, targetSrv);
+                        }
+                    } catch (eCS) {}
+                }
+
+                autoLoginLastStatus = { done: false, submitted: true, stage: "submitted_token", account: pal.account };
+                send({ type: "autologin_status", ok: true, stage: "submitted_token", account: pal.account });
+                return;
+            }
+            else {
+                pal.submitted = true;
+                autoLoginLastStatus = { done: true, submitted: false, stage: "need_credentials", account: pal.account, err: "Chưa cấu hình mật khẩu hoặc token registry" };
+                send({ type: "autologin_status", ok: false, stage: "need_credentials", account: pal.account });
+                pendingAutoLogin = null;
+                return;
+            }
+        }
+    } catch (eGU) {
+        send({ type: "log", msg: "Error in tickAutoLoginStep(" + sourceTag + "): " + eGU });
+    }
+}
+
+try {
+    var mluOff = off('__MLOGIN_UPDATE__');
+    if (!mluOff.isNull()) {
+        mloginUpdateHook = Interceptor.attach(baseAddr.add(mluOff), {
+            onEnter: function(args) {
+                if (shuttingDown) return;
+                if (args[0] && !args[0].isNull()) {
+                    lastMLoginUIInst = args[0];
+                }
+                if (pendingAutoLogin !== null) {
+                    tickAutoLoginStep("mlogin_update");
+                }
+            }
+        });
+    }
+} catch (eHookMLU) {}
 
 var pDomainGet = ga.findExportByName('il2cpp_domain_get');
 var pThreadAttach = ga.findExportByName('il2cpp_thread_attach');
@@ -13002,6 +13110,12 @@ rpc.exports = {
             }
         } catch (eGU) {}
         try {
+            if (mloginUpdateHook !== null) {
+                mloginUpdateHook.detach();
+                mloginUpdateHook = null;
+            }
+        } catch (eMLU) {}
+        try {
             if (userInvDropRecvHook !== null) {
                 userInvDropRecvHook.detach();
                 userInvDropRecvHook = null;
@@ -13278,6 +13392,7 @@ class MegDirectEngine:
             "__GAME_TYPE_INFO__": o("game_type_info"),
             "__ITEM_STORAGE_TYPE_INFO__": o("item_storage_type_info"),
             "__MLOGIN_UI_TYPE_INFO__": o("mlogin_ui_type_info"),
+            "__MLOGIN_UPDATE__": o("mlogin_update"),
             "__MLOGIN_SUBMIT__": o("mlogin_submit"),
             "__MLOGIN_TOKEN_LOGIN__": o("mlogin_token_login"),
             "__SET_AUTO_LOGIN__": o("set_auto_login"),
@@ -13532,6 +13647,17 @@ class MegDirectEngine:
                                 pass
                     elif p_type == "autologin_status":
                         self.last_autologin_status = payload
+                    elif p_type == "log":
+                        log_msg = str(payload.get("msg", "") or "").strip()
+                        if log_msg:
+                            if not hasattr(self, "autologin_logs"):
+                                self.autologin_logs = []
+                            self.autologin_logs.append(log_msg)
+                            if len(self.autologin_logs) > 50:
+                                self.autologin_logs = self.autologin_logs[-50:]
+                            if "[AutoLogin]" in log_msg:
+                                trace_frida_event("AUTOLOGIN_DIAG", log_msg, pid=self.pid, level="INFO")
+                            _safe_log(f"[MegDirectEngine] [PID {self.pid}] {log_msg}")
                     elif p_type == "autologin_characters_found":
                         self.last_autologin_characters = payload.get("characters", [])
                         self.last_autologin_account = payload.get("account", "")
@@ -15674,6 +15800,7 @@ class MegDirectEngine:
 
     def auto_login(self, server: int = 1, account: str = "", character: str = "", password: str = "", token: str = "") -> Dict[str, Any]:
         """Gửi lệnh AutoLogin native vào GameAssembly.dll, hỗ trợ QuickSwitch, token registry và submit mật khẩu trực tiếp."""
+        self.last_autologin_status = None
         if self.is_ready:
             try:
                 res = self._call("autoLogin", int(server), str(account), str(character), str(password), str(token))
@@ -15740,6 +15867,16 @@ class MegDirectEngine:
     def get_autologin_characters(self) -> List[Dict[str, Any]]:
         """Lấy danh sách các nhân vật đọc được từ bộ nhớ khi login vào Scene 3 (Lobby)."""
         return getattr(self, "last_autologin_characters", [])
+
+    def get_autologin_account(self) -> str:
+        """Lấy tên tài khoản đọc được từ bộ nhớ khi login vào Scene 3 (Lobby)."""
+        return getattr(self, "last_autologin_account", "")
+
+    def pop_autologin_logs(self) -> List[str]:
+        """Lấy và xóa hàng đợi log chẩn đoán từ Frida agent."""
+        logs = getattr(self, "autologin_logs", [])
+        self.autologin_logs = []
+        return logs
 
     # ==========================================================================
     # AUTO QUEST (NHIỆM VỤ CẤP 2 / MARLON / CẤP 3) NATIVE RPC WRAPPERS

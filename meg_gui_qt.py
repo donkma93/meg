@@ -178,7 +178,7 @@ try:
         DashboardHeadlessMixin,
         MEGAMUWindowManager,
     )
-    APP_VERSION = "v1.7.1"
+    APP_VERSION = "v1.7.2"
 except BaseException as _imp_err:
     _report_fatal_startup_error(_imp_err)
     raise
@@ -2363,7 +2363,7 @@ class DashboardAppQt(QMainWindow):
         if not updater:
             return
         try:
-            res = updater.check_for_updates(APP_VERSION)
+            res = updater.check_for_updates(APP_VERSION, asset_keywords=("megamu_autotrain", "megamu_pro", "dashboard"))
             if isinstance(res, dict) and res.get("has_update"):
                 self.update_info = res
                 latest = res.get("latest_version", "?")
@@ -2398,7 +2398,7 @@ class DashboardAppQt(QMainWindow):
         self.btn_update.setText("⏳ Kiểm tra...")
         def _w():
             try:
-                res = updater.check_for_updates(APP_VERSION)
+                res = updater.check_for_updates(APP_VERSION, asset_keywords=("megamu_autotrain", "megamu_pro", "dashboard"))
                 has_u = bool(res.get("has_update")) if isinstance(res, dict) else False
                 def _done():
                     self.btn_update.setEnabled(True)

@@ -81,7 +81,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "1.3"
+APP_VERSION = "1.7.2"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 BASE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
@@ -2825,6 +2825,8 @@ class SnowmanManager(QObject):
         self.offsets = offsets
         self.js_code = build_snowman_frida_js(offsets)
         self._lock = threading.Lock()
+        self._attach_lock = threading.Lock()
+        self._last_attach_ts: float = 0.0
         self._workers: Dict[int, threading.Event] = {}
         self._sessions: Dict[int, tuple[frida.core.Session, frida.core.Script]] = {}
         self._sniffer_pid: int = 0
@@ -2853,14 +2855,66 @@ class SnowmanManager(QObject):
         with self._lock:
             pair = self._sessions.get(pid)
         if pair is not None:
-            return pair
-        sess = frida.attach(pid)
-        sc = sess.create_script(self.js_code)
-        sc.on("message", lambda msg, data, p=pid: self._on_frida_msg(p, msg))
-        sc.load()
-        with self._lock:
-            self._sessions[pid] = (sess, sc)
-        return sess, sc
+            sess0, sc0 = pair
+            try:
+                if not getattr(sess0, "is_detached", False):
+                    return pair
+            except Exception:
+                pass
+            self._detach_pid(pid)
+
+        last_err: Optional[Exception] = None
+        with self._attach_lock:
+            # Re-check after acquiring attach lock
+            with self._lock:
+                pair = self._sessions.get(pid)
+            if pair is not None:
+                return pair
+
+            for attempt in range(1, 4):
+                if not psutil.pid_exists(pid):
+                    raise RuntimeError(f"PID {pid} đã thoát")
+                # Giãn cách nhẹ giữa các lần attach nhiều slot để tránh nghẽn injector Windows
+                gap = time.time() - self._last_attach_ts
+                if gap < 0.25:
+                    time.sleep(0.25 - gap)
+                sess = None
+                sc = None
+                try:
+                    self._last_attach_ts = time.time()
+                    sess = frida.attach(pid)
+                    sc = sess.create_script(self.js_code)
+                    sc.on("message", lambda msg, data, p=pid: self._on_frida_msg(p, msg))
+                    sc.load()
+
+                    def _on_det(reason, crash=None, p=pid):
+                        with self._lock:
+                            self._sessions.pop(p, None)
+
+                    try:
+                        sess.on("detached", _on_det)
+                    except Exception:
+                        pass
+
+                    with self._lock:
+                        self._sessions[pid] = (sess, sc)
+                    return sess, sc
+                except Exception as e:
+                    last_err = e
+                    try:
+                        if sc is not None:
+                            sc.unload()
+                    except Exception:
+                        pass
+                    try:
+                        if sess is not None:
+                            sess.detach()
+                    except Exception:
+                        pass
+                    if attempt < 3:
+                        self._emit_log(f"[PID {pid}] Thử gắn Frida lại ({attempt}/3): {e}", "warn")
+                        time.sleep(0.6 * attempt)
+        raise last_err if last_err is not None else RuntimeError(f"Không thể attach Frida tới PID {pid}")
 
     def _detach_pid(self, pid: int) -> None:
         with self._lock:
@@ -2951,14 +3005,26 @@ class SnowmanManager(QObject):
                 except Exception:
                     self._detach_pid(pid)
             try:
-                sess = frida.attach(pid)
-                sc = sess.create_script(self.js_code)
-                sc.load()
-                snap = sc.exports_sync.snapshot()
-                sc.unload()
-                sess.detach()
-                snap["pid"] = pid
-                results.append(snap)
+                with self._attach_lock:
+                    with self._lock:
+                        existing2 = self._sessions.get(pid)
+                    if existing2 is not None:
+                        snap = existing2[1].exports_sync.snapshot()
+                        snap["pid"] = pid
+                        results.append(snap)
+                        continue
+                    gap = time.time() - self._last_attach_ts
+                    if gap < 0.25:
+                        time.sleep(0.25 - gap)
+                    self._last_attach_ts = time.time()
+                    sess = frida.attach(pid)
+                    sc = sess.create_script(self.js_code)
+                    sc.load()
+                    snap = sc.exports_sync.snapshot()
+                    sc.unload()
+                    sess.detach()
+                    snap["pid"] = pid
+                    results.append(snap)
             except Exception as e:
                 results.append({"pid": pid, "ok": False, "error": str(e)})
         self.clients_updated.emit(results)
@@ -3303,6 +3369,8 @@ class SnowmanManager(QObject):
         options_provider,
     ) -> None:
         player_label = f"PID {pid}"
+        sc = None
+        applied_eco_fps: Optional[int] = None
         try:
             if stop_ev.is_set():
                 return
@@ -4045,16 +4113,17 @@ class SnowmanManager(QObject):
                 self.account_state_changed.emit(pid, f"Lỗi: {e}", "danger")
                 self._emit_log(f"[{player_label}] Lỗi worker: {e}", "danger")
         finally:
-            try:
-                sc.exports_sync.set_auto_confirm_santa(False)
-            except Exception:
-                pass
-            if applied_eco_fps is not None:
+            if sc is not None:
                 try:
-                    sc.exports_sync.queue_restore_fps()
-                    time.sleep(0.12)
+                    sc.exports_sync.set_auto_confirm_santa(False)
                 except Exception:
                     pass
+                if applied_eco_fps is not None:
+                    try:
+                        sc.exports_sync.queue_restore_fps()
+                        time.sleep(0.12)
+                    except Exception:
+                        pass
             with self._lock:
                 if self._workers.get(pid) is stop_ev:
                     self._workers.pop(pid, None)
@@ -4207,6 +4276,10 @@ class SnowmanSantaWindow(QMainWindow):
         self.btn_start_selected.setProperty("tone", "success")
         self.btn_stop_all = QPushButton("DỪNG TẤT CẢ")
         self.btn_stop_all.setProperty("tone", "danger")
+        self.btn_update = QPushButton("🔄 Cập nhật")
+        self.btn_update.setToolTip("Kiểm tra và tải bản cập nhật mới nhất từ GitHub Releases")
+        self.btn_update.clicked.connect(lambda: self.check_for_updates_ui(manual=True))
+        self._update_info: Optional[Dict[str, Any]] = None
 
         for b in (
             self.btn_scan,
@@ -4214,9 +4287,11 @@ class SnowmanSantaWindow(QMainWindow):
             self.btn_trim_ram_now,
             self.btn_start_selected,
             self.btn_stop_all,
+            self.btn_update,
         ):
             tl.addWidget(b)
         bl.addWidget(top_bar)
+        QTimer.singleShot(2500, lambda: self.check_for_updates_ui(manual=False))
 
         # ── Main Stacked Workspace (3 trang thoáng, rõ ràng) ──────────────────
         self.main_stack = QStackedWidget()
@@ -5126,6 +5201,59 @@ class SnowmanSantaWindow(QMainWindow):
         self.btn_sniff_toggle.clicked.connect(self._on_toggle_sniffer)
         self.btn_export_pkt.clicked.connect(self._on_export_packets)
         self.btn_clear_bottom.clicked.connect(self._on_clear_bottom)
+
+    def check_for_updates_ui(self, manual: bool = False) -> None:
+        try:
+            import updater
+        except Exception:
+            if manual:
+                QMessageBox.information(self, "Cập nhật", "Module updater chưa khả dụng.")
+            return
+        if manual and self._update_info and self._update_info.get("has_update"):
+            try:
+                from ui_qt.dialogs import UpdateDialogQt
+                UpdateDialogQt(self._update_info, f"v{APP_VERSION}", self).exec()
+            except Exception as exc:
+                QMessageBox.information(self, "Cập nhật", f"Có bản mới {self._update_info.get('latest_version')}.\n{self._update_info.get('release_url')}\n({exc})")
+            return
+
+        if manual:
+            self.btn_update.setEnabled(False)
+            self.btn_update.setText("⏳ Kiểm tra...")
+
+        def _w() -> None:
+            try:
+                res = updater.check_for_updates(f"v{APP_VERSION}", asset_keywords=("santa",))
+                has_u = bool(isinstance(res, dict) and res.get("has_update"))
+                def _done() -> None:
+                    self.btn_update.setEnabled(True)
+                    if has_u:
+                        self._update_info = res
+                        latest = res.get("latest_version", "?")
+                        self.btn_update.setText(f"🔥 Bản {latest}!")
+                        self.btn_update.setProperty("tone", "warn")
+                        self.btn_update.style().unpolish(self.btn_update)
+                        self.btn_update.style().polish(self.btn_update)
+                        if manual:
+                            try:
+                                from ui_qt.dialogs import UpdateDialogQt
+                                UpdateDialogQt(res, f"v{APP_VERSION}", self).exec()
+                            except Exception as exc:
+                                QMessageBox.information(self, "Cập nhật", f"Có bản mới {latest}:\n{res.get('release_url')}\n({exc})")
+                    else:
+                        self.btn_update.setText("🔄 Cập nhật")
+                        if manual:
+                            QMessageBox.information(self, "Cập nhật", f"Bạn đang dùng phiên bản mới nhất (v{APP_VERSION}).")
+                QTimer.singleShot(0, _done)
+            except Exception as e:
+                def _err() -> None:
+                    self.btn_update.setEnabled(True)
+                    self.btn_update.setText("🔄 Cập nhật")
+                    if manual:
+                        QMessageBox.warning(self, "Cập nhật", str(e))
+                QTimer.singleShot(0, _err)
+
+        threading.Thread(target=_w, daemon=True).start()
 
     def _switch_main_tab(self, index: int) -> None:
         self.main_stack.setCurrentIndex(index)

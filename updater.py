@@ -63,7 +63,28 @@ def _get_auth_headers() -> Dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
     return {}
 
-def check_for_updates(current_version: str = "v1.7.1") -> Dict[str, Any]:
+def _pick_release_asset(assets: list, asset_keywords: Optional[Tuple[str, ...]] = None) -> Optional[Dict[str, Any]]:
+    """Chọn asset phù hợp nhất trong GitHub Release theo từ khóa của từng ứng dụng."""
+    if not assets:
+        return None
+    pool = assets
+    if asset_keywords:
+        kws = tuple(k.lower() for k in asset_keywords if k)
+        matched = [a for a in assets if any(k in a.get("name", "").lower() for k in kws)]
+        if matched:
+            pool = matched
+    exe_ast = next(
+        (a for a in pool if a.get("name", "").lower().endswith(".exe") and not any(k in a.get("name", "").lower() for k in ("setup", "installer"))),
+        None,
+    )
+    if not exe_ast:
+        exe_ast = next((a for a in pool if a.get("name", "").lower().endswith(".exe")), None)
+    if not exe_ast:
+        exe_ast = next((a for a in pool if a.get("name", "").lower().endswith(".zip")), None)
+    return exe_ast
+
+
+def check_for_updates(current_version: str = "v1.7.2", asset_keywords: Optional[Tuple[str, ...]] = None) -> Dict[str, Any]:
     """
     Kiểm tra phiên bản mới nhất từ GitHub Releases hoặc Tags.
     Trả về dict chi tiết gồm: has_update, latest_version, release_notes, download_url...
@@ -112,13 +133,8 @@ def check_for_updates(current_version: str = "v1.7.1") -> Dict[str, Any]:
                     res_data["release_notes"] = highest_rel.get("body", "Có bản cập nhật mới từ hệ thống.")
                     res_data["release_url"] = highest_rel.get("html_url", GITHUB_RELEASES_PAGE)
 
-                    # Ưu tiên tìm asset file .exe của dashboard trước (không phải installer) để cập nhật trực tiếp
                     assets = highest_rel.get("assets", [])
-                    exe_ast = next((a for a in assets if a.get("name", "").lower().endswith(".exe") and not any(k in a.get("name", "").lower() for k in ("setup", "installer"))), None)
-                    if not exe_ast:
-                        exe_ast = next((a for a in assets if a.get("name", "").lower().endswith(".exe")), None)
-                    if not exe_ast:
-                        exe_ast = next((a for a in assets if a.get("name", "").lower().endswith(".zip")), None)
+                    exe_ast = _pick_release_asset(assets, asset_keywords)
                     if exe_ast:
                         res_data["download_url"] = exe_ast.get("browser_download_url")
                         res_data["asset_name"] = exe_ast.get("name")
@@ -138,11 +154,7 @@ def check_for_updates(current_version: str = "v1.7.1") -> Dict[str, Any]:
                     res_data["release_notes"] = data.get("body", "Có bản cập nhật mới từ hệ thống.")
                     res_data["release_url"] = data.get("html_url", GITHUB_RELEASES_PAGE)
                     assets = data.get("assets", [])
-                    exe_ast = next((a for a in assets if a.get("name", "").lower().endswith(".exe") and not any(k in a.get("name", "").lower() for k in ("setup", "installer"))), None)
-                    if not exe_ast:
-                        exe_ast = next((a for a in assets if a.get("name", "").lower().endswith(".exe")), None)
-                    if not exe_ast:
-                        exe_ast = next((a for a in assets if a.get("name", "").lower().endswith(".zip")), None)
+                    exe_ast = _pick_release_asset(assets, asset_keywords)
                     if exe_ast:
                         res_data["download_url"] = exe_ast.get("browser_download_url")
                         res_data["asset_name"] = exe_ast.get("name")
@@ -334,6 +346,19 @@ def apply_exe_update_and_restart(new_file_path: Path, current_exe_path: Optional
     """
     if current_exe_path is None:
         current_exe_path = get_current_executable_path()
+
+    # Nếu file tải về là bộ cài đặt Windows Setup.exe -> chạy trực tiếp trình cài đặt thay vì copy đè binary
+    new_name_l = Path(new_file_path).name.lower()
+    if new_name_l.endswith(".exe") and any(k in new_name_l for k in ("setup", "installer")):
+        try:
+            subprocess.Popen(
+                [str(new_file_path), "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"],
+                close_fds=True,
+            )
+            sys.exit(0)
+        except Exception as e:
+            print(f"[Updater] Lỗi chạy bộ cài đặt cập nhật: {e}", flush=True)
+            raise
 
     # Tuyệt đối không ghi đè python.exe / pythonw.exe khi đang chạy từ mã nguồn dev
     if current_exe_path.name.lower() in ("python.exe", "pythonw.exe"):

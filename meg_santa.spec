@@ -9,8 +9,10 @@ binaries = []
 hiddenimports = [
     'frida',
     'psutil',
+    'updater',
     'ui_qt',
     'ui_qt.theme',
+    'ui_qt.dialogs',
     'PySide6.QtCore',
     'PySide6.QtGui',
     'PySide6.QtWidgets',

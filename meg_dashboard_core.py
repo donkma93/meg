@@ -2269,6 +2269,24 @@ class SlotController:
 
         threading.Thread(target=_stop_cleanup, daemon=True).start()
 
+    def is_in_mirror_or_entered_current_event(self, check_engine: bool = True) -> bool:
+        """Kiểm tra Slot đang snipe/đánh Mirror hoặc đã vào được Mirror trong khung giờ hiện tại (:10-:25)."""
+        if getattr(self, "_mirror_dungeon_running", False) or getattr(self, "mirror_sniping", False):
+            return True
+        now = datetime.now()
+        cur_hour_key = now.strftime("%Y-%m-%d_%H")
+        if getattr(self, "_last_mirror_entered_hour_key", "") == cur_hour_key and now.minute < 25:
+            return True
+        if check_engine and self.assigned_pid and psutil.pid_exists(self.assigned_pid):
+            try:
+                eng = self.engine or (MegDirectEngine.get_engine(self.assigned_pid) if MegDirectEngine else None)
+                if eng and eng.is_ready and eng.is_mirror_event_map():
+                    self._last_mirror_entered_hour_key = cur_hour_key
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _pause_train_for_mirror(self, reason: str = ""):
         """Tạm dừng AutoTrain cho Slot khi sự kiện Mirror bắt đầu."""
         with self._mirror_lock:
@@ -2541,6 +2559,12 @@ class SlotController:
             if self.moss_running:
                 return True
 
+            if self.is_in_mirror_or_entered_current_event():
+                self.app.after(0, lambda s=self.slot_idx, c=self.char_name: self.app.append_moss_log(
+                    f"[Slot {s:02d} - {c}] 🛡️ Đã vào sự kiện Mirror khung giờ này — bỏ qua quay Moss để tiếp tục Auto Train."
+                ))
+                return False
+
             if license_client and not license_client.has_license_module("moss"):
                 self.app.after(0, lambda s=self.slot_idx: self.app.append_moss_log(
                     f"[Slot {s:02d}] ❌ Bản quyền chưa kích hoạt Module Moss Merchant!"
@@ -2584,6 +2608,12 @@ class SlotController:
 
                 if not eng.is_ready:
                     eng.attach()
+
+                if self.is_in_mirror_or_entered_current_event():
+                    self.app.after(0, lambda s=self.slot_idx, c=self.char_name: self.app.append_moss_log(
+                        f"[Slot {s:02d} - {c}] 🛡️ Đang/đã vào Mirror khung giờ này — không di chuyển tới Moss."
+                    ))
+                    return
 
                 # 1. Tạm dừng Auto Train nếu đang chạy để tránh xung đột di chuyển / giữ bãi
                 if self.worker or self.auto_requested:
@@ -4427,6 +4457,12 @@ class SlotController:
                 if not eng.is_ready:
                     eng.attach()
 
+                if self.is_in_mirror_or_entered_current_event():
+                    self.app.after(0, lambda s=self.slot_idx, c=self.char_name: self.app.append_moss_log(
+                        f"[Slot {s:02d} - {c}] 🛡️ Đang/đã vào Mirror khung giờ này — không di chuyển tới Moss."
+                    ))
+                    return
+
                 # 1. Tạm dừng Auto Train nếu đang chạy để tránh xung đột di chuyển / giữ bãi
                 if self.worker or self.auto_requested:
                     self.moss_paused_worker = True
@@ -4852,6 +4888,7 @@ class SlotController:
                         ))
                     return
                 self._mirror_dungeon_running = True
+                self._last_mirror_entered_hour_key = datetime.now().strftime("%Y-%m-%d_%H")
 
             try:
                 self._pause_train_for_mirror("Đang trong sự kiện Double Goer")
@@ -6210,12 +6247,18 @@ class DashboardHeadlessMixin:
 
     def start_all_moss_auto(self):
         """Kích hoạt Auto Quay Moss ĐỒNG THỜI (Parallel) cho các tài khoản ĐÃ TÍCH CHỌN đang kết nối."""
-        selected_ctrls = [
-            ctrl for ctrl in self.controllers
-            if getattr(ctrl, "moss_enabled", True) and ctrl.assigned_pid and psutil.pid_exists(ctrl.assigned_pid)
-        ]
+        selected_ctrls = []
+        for ctrl in self.controllers:
+            if not (getattr(ctrl, "moss_enabled", True) and ctrl.assigned_pid and psutil.pid_exists(ctrl.assigned_pid)):
+                continue
+            if ctrl.is_in_mirror_or_entered_current_event():
+                self.after(0, lambda s=ctrl.slot_idx, c=ctrl.char_name: self.append_moss_log(
+                    f"[Slot {s:02d} - {c}] 🛡️ Đã vào Mirror — bỏ qua đợt Moss này."
+                ))
+                continue
+            selected_ctrls.append(ctrl)
         if not selected_ctrls:
-            self.after(0, lambda: self.append_moss_log("⚠️ Không có tài khoản đã chọn nào đang kết nối để chạy Auto Moss!"))
+            self.after(0, lambda: self.append_moss_log("⚠️ Không có tài khoản đã chọn nào hợp lệ (hoặc đang ưu tiên Mirror) để chạy Auto Moss!"))
             return
 
         cnt = len(selected_ctrls)
@@ -6224,9 +6267,14 @@ class DashboardHeadlessMixin:
             threading.Thread(target=ctrl.start_moss, name=f"MossStartSlot_{ctrl.slot_idx}", daemon=True).start()
 
     def stop_all_moss_auto(self):
-        """Dừng Auto Quay Moss trên các tài khoản."""
+        """Dừng Auto Quay Moss trên các tài khoản và khôi phục Auto Train nếu đã bị tạm dừng trước đó."""
         for ctrl in self.controllers:
+            was_running = bool(getattr(ctrl, "moss_running", False))
             ctrl.stop_moss()
+            if not was_running and getattr(ctrl, "moss_paused_worker", False) and not ctrl.is_in_mirror_or_entered_current_event(check_engine=False):
+                ctrl.moss_paused_worker = False
+                if ctrl.assigned_pid and getattr(self, "running", True):
+                    threading.Thread(target=ctrl.start_auto, daemon=True).start()
         self.append_moss_log("⏹️ Đã dừng Auto Moss trên toàn bộ tài khoản.")
 
     def _periodic_moss_scheduler(self):

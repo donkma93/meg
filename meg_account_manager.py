@@ -24,6 +24,8 @@ DEFAULT_SPOT_CONFIG = {
     "x": 125,
     "y": 125,
     "auto_helper": True,
+    "auto_offattack": False,
+    "offattack_delay_sec": 60,
     "batch_size": 5,
     "delay_sec": 2.5,
     "throttle_fps": True,
@@ -228,9 +230,14 @@ class AccountManager:
         spot_map: Optional[str] = None,
         spot_x: Optional[int] = None,
         spot_y: Optional[int] = None,
-        category: Optional[str] = None
+        category: Optional[str] = None,
+        token: Optional[str] = None,
+        spot_profile: Optional[str] = None,
+        cycle_minutes: Optional[int] = None,
+        offattack_delay_sec: Optional[int] = None,
+        spot_mode: Optional[str] = None,
     ) -> bool:
-        """Cập nhật mật khẩu, tên tài khoản mới, nhân vật, server, slot, tọa độ hoặc phân loại mục đích của tài khoản."""
+        """Cập nhật mật khẩu, token, tên tài khoản mới, nhân vật, server, slot, tọa độ hoặc phân loại mục đích của tài khoản."""
         for a in self.accounts:
             if a["username"].lower() == username.lower():
                 if new_username and new_username.strip():
@@ -243,6 +250,12 @@ class AccountManager:
                         a.pop("password", None)
                     else:
                         a["password"] = password
+                if token is not None:
+                    tok_clean = token.strip()
+                    if not tok_clean:
+                        a.pop("token", None)
+                    else:
+                        a["token"] = tok_clean
                 if character is not None:
                     a["character"] = character
                     if character and character not in a.get("characters_list", []):
@@ -256,6 +269,28 @@ class AccountManager:
                         a.pop("preferred_slot", None)
                 if category is not None:
                     a["category"] = category.strip() or "Chung"
+                if spot_profile is not None:
+                    sp_clean = spot_profile.strip()
+                    if not sp_clean:
+                        a.pop("spot_profile", None)
+                    else:
+                        a["spot_profile"] = sp_clean
+                if cycle_minutes is not None:
+                    if int(cycle_minutes) > 0:
+                        a["cycle_minutes"] = int(cycle_minutes)
+                    else:
+                        a.pop("cycle_minutes", None)
+                if offattack_delay_sec is not None:
+                    if int(offattack_delay_sec) >= 0:
+                        a["offattack_delay_sec"] = int(offattack_delay_sec)
+                    else:
+                        a.pop("offattack_delay_sec", None)
+                if spot_mode is not None:
+                    sm_clean = str(spot_mode).strip()
+                    if sm_clean in ("spot_off", "spot_only", "none"):
+                        a["spot_mode"] = sm_clean
+                    else:
+                        a.pop("spot_mode", None)
                 if spot_map is not None:
                     if not spot_map.strip():
                         a.pop("spot_map", None)
@@ -579,6 +614,9 @@ class AccountManager:
                 if not psutil.pid_exists(pid):
                     _log(f"❌ [PID {pid}] Tiến trình game đã bị đóng!")
                     return False
+                if hasattr(eng, "pop_autologin_logs"):
+                    for j_msg in eng.pop_autologin_logs():
+                        _log(f"🩺 [PID {pid}] {j_msg}")
                 status = eng.get_autologin_status()
                 stage = status.get("stage", "")
 
@@ -598,8 +636,9 @@ class AccountManager:
                             self.save_accounts()
                             _log(f"📋 [PID {pid} - {username}] Đã nhận diện {len(char_names)} nhân vật từ Game: [{', '.join(char_names)}]. Tự động chọn và vào thẳng nhân vật '{acc['character']}'...")
 
-                if status.get("submitted") or status.get("done"):
-                    submitted = True
+                if status.get("submitted") or status.get("done") or stage == "connecting_server":
+                    if status.get("submitted") or status.get("done"):
+                        submitted = True
                     if stage != last_logged_stage:
                         last_logged_stage = stage
                         if stage == "submitted_password":
@@ -625,6 +664,16 @@ class AccountManager:
                     break
                 time.sleep(0.3)
 
+            if not submitted:
+                try:
+                    sc_end = eng.get_scene_state() or {}
+                    if sc_end.get("type") == 4:
+                        submitted = True
+                except Exception:
+                    pass
+            if not submitted:
+                final_status = eng.get_autologin_status() or {}
+                _log(f"⚠️ [PID {pid} - {username}] Hết 40s chờ AutoLogin (stage='{final_status.get('stage', '')}')")
             return submitted
         except Exception as eE:
             _log(f"⚠️ [PID {pid}] Lỗi khi gọi AutoLogin: {eE}")
@@ -684,10 +733,13 @@ class AccountManager:
         target_x: int = 125,
         target_y: int = 125,
         enable_helper: bool = True,
+        auto_offattack: bool = False,
+        offattack_delay_sec: float = 60.0,
         throttle_fps: bool = True,
         target_fps: int = 15,
         on_log: Optional[Callable[[str], None]] = None,
-        cancel_check: Optional[Callable[[], bool]] = None
+        cancel_check: Optional[Callable[[], bool]] = None,
+        on_offattack_countdown: Optional[Callable[[int], None]] = None,
     ) -> bool:
         """
         Tự động đưa nhân vật đã login ra bãi train:
@@ -727,14 +779,16 @@ class AccountManager:
                     return False
 
                 sc = eng.get_scene_state()
-                # Type 4 = Playing
-                if sc.get("type") == 4 and sc.get("worldReady"):
+                p_info = eng.get_player_info(allow_blocking=False)
+                # Type 4 = Playing & tọa độ/map đã sẵn sàng
+                if sc.get("type") == 4 and sc.get("worldReady") and (
+                    not p_info or p_info.get("mapId", -1) >= 0
+                ):
                     in_world = True
                     break
 
                 # Fallback kiểm tra qua player info
-                p_info = eng.get_player_info(allow_blocking=False)
-                if p_info and p_info.get("mapId", -1) >= 0 and (p_info.get("x", 0) > 0 or p_info.get("y", 0) > 0 or p_info.get("name")):
+                if p_info and p_info.get("mapId", -1) >= 0 and (p_info.get("x", 0) > 0 or p_info.get("y", 0) > 0):
                     in_world = True
                     break
 
@@ -743,86 +797,163 @@ class AccountManager:
             if not in_world:
                 _log(f"⚠️ [PID {pid}] Hết 40s chờ vào game. Thử gửi lệnh di chuyển...")
 
-            # 2. Xử lý chuyển Map qua MapResolver
+            # 2. Helper chuẩn hóa Warp + NavMesh + MuHelper (dùng cho cả lần đầu và phục hồi khi bị PK / lệch bãi)
             map_name_clean = str(map_name or "arena").strip()
             from meg_auto_worker import MapResolver
             resolver = MapResolver.get_instance()
             cmd = resolver.resolve(map_name_clean)
             if not cmd:
                 cmd = f"/m {map_name_clean}" if not map_name_clean.startswith("/") else map_name_clean
-            target_map_id = resolver.get_map_id(map_name_clean)
+            target_map_id = resolver.expected_map_id(map_name_clean)
 
-            cur_info = eng.get_player_info()
-            cur_map_id = cur_info.get("mapId", -1) if cur_info else -1
+            def _ensure_at_spot() -> bool:
+                cur_info = eng.get_player_info()
+                cur_map_id = cur_info.get("mapId", -1) if cur_info else -1
+                cx0 = cur_info.get("x", 0) if cur_info else 0
+                cy0 = cur_info.get("y", 0) if cur_info else 0
+                dist0 = ((cx0 - target_x) ** 2 + (cy0 - target_y) ** 2) ** 0.5
 
-            need_warp = True
-            if target_map_id is not None and cur_map_id == target_map_id:
-                need_warp = False
-                _log(f"🗺️ [PID {pid}] Nhân vật đã ở sẵn Map '{map_name_clean}' (MapID {cur_map_id}). Không cần warp.")
+                need_warp = (target_map_id is None) or (cur_map_id != target_map_id)
+                if not need_warp:
+                    _log(f"🗺️ [PID {pid}] Nhân vật đã ở sẵn Map '{map_name_clean}' (MapID {cur_map_id}). Không cần warp.")
+                else:
+                    for warp_try in range(1, 4):
+                        if cancel_check and cancel_check():
+                            return False
+                        if not psutil.pid_exists(pid):
+                            return False
+                        _log(f"⚡ [PID {pid}] Đang dịch chuyển đến Map '{map_name_clean}' (lần {warp_try}/3) bằng lệnh: {cmd}...")
+                        eng.send_chat(cmd)
+                        time.sleep(1.5)
+                        for _ in range(15):
+                            if cancel_check and cancel_check():
+                                return False
+                            sc_w = eng.get_scene_state()
+                            if sc_w.get("worldReady"):
+                                break
+                            time.sleep(0.4)
+                        cur_info = eng.get_player_info()
+                        if cur_info:
+                            cur_map_id = cur_info.get("mapId", -1)
+                            cx0 = cur_info.get("x", 0)
+                            cy0 = cur_info.get("y", 0)
+                            dist0 = ((cx0 - target_x) ** 2 + (cy0 - target_y) ** 2) ** 0.5
+                        if target_map_id is None or cur_map_id == target_map_id:
+                            break
+                        _log(f"⚠️ [PID {pid}] Vẫn đang ở MapID {cur_map_id} (cần {target_map_id}), thử warp lại...")
+                        time.sleep(1.0)
 
-            if need_warp:
-                _log(f"⚡ [PID {pid}] Đang dịch chuyển đến Map '{map_name_clean}' bằng lệnh: {cmd}...")
-                eng.send_chat(cmd)
-                time.sleep(1.2)
-                # Chờ nạp world sau warp
-                for _ in range(15):
-                    if cancel_check and cancel_check():
-                        return False
-                    sc = eng.get_scene_state()
-                    if sc.get("worldReady"):
-                        break
-                    time.sleep(0.4)
+                if dist0 <= 3.0 and not need_warp:
+                    _log(f"🎯 [PID {pid}] Nhân vật đã đứng đúng bãi ({cx0}, {cy0}).")
+                else:
+                    _log(f"🏃 [PID {pid}] Đang di chuyển NavMesh tới tọa độ bãi ({target_x}, {target_y})...")
+                    eng.start_auto_move(target_x, target_y, helper=enable_helper)
 
-            # 3. Chạy NavMesh tới tọa độ bãi (X, Y)
-            _log(f"🏃 [PID {pid}] Đang di chuyển NavMesh tới tọa độ bãi ({target_x}, {target_y})...")
-            eng.start_auto_move(target_x, target_y, helper=enable_helper)
+                    start_move = time.time()
+                    arrived = False
+                    while time.time() - start_move < 40.0:
+                        if cancel_check and cancel_check():
+                            eng.stop_auto_move()
+                            return False
+                        if not psutil.pid_exists(pid):
+                            return False
 
-            # Theo dõi quá trình di chuyển (tối đa 40s)
-            start_move = time.time()
-            arrived = False
-            while time.time() - start_move < 40.0:
+                        info = eng.get_player_info()
+                        if info:
+                            cx = info.get("x", 0)
+                            cy = info.get("y", 0)
+                            dist = ((cx - target_x) ** 2 + (cy - target_y) ** 2) ** 0.5
+                            if dist <= 3.0:
+                                arrived = True
+                                _log(f"🎯 [PID {pid}] ĐÃ ĐẾN BÃI TRAIN TỌA ĐỘ ({cx}, {cy}) (Khoảng cách {dist:.1f})!")
+                                break
+                            elif not info.get("isMoving") and dist <= 6.0 and (time.time() - start_move > 4.0):
+                                arrived = True
+                                _log(f"🎯 [PID {pid}] Đã dừng tại tọa độ bãi ({cx}, {cy})!")
+                                break
+                        time.sleep(0.7)
+
+                    if not arrived:
+                        _log(f"⚠️ [PID {pid}] Đã hết thời gian di chuyển (40s). Kích hoạt trạng thái bãi tại vị trí hiện tại.")
+
+                if enable_helper:
+                    if not eng.is_helper_active():
+                        _log(f"🤖 [PID {pid}] Đang kích hoạt MuHelper...")
+                        eng.start_helper(target_x, target_y)
+                        time.sleep(0.6)
+                    if eng.is_helper_active():
+                        _log(f"✅ [PID {pid}] MuHelper đang hoạt động đánh quái tự động!")
+                    else:
+                        _log(f"⚠️ [PID {pid}] Thử bật lại MuHelper lần 2...")
+                        eng.start_helper(target_x, target_y)
+                return True
+
+            if not _ensure_at_spot():
+                return False
+
+            # 5. Kiểm tra ổn định tại bãi (mặc định 60s) trước khi /offattack — nếu bị PK / lệch vị trí sẽ tự quay lại bãi
+            if auto_offattack:
+                settle_sec = max(0.0, float(offattack_delay_sec))
+                if settle_sec > 0.0:
+                    _log(f"⏳ [PID {pid}] Đã tới bãi ({target_x}, {target_y}), theo dõi ổn định {int(settle_sec)}s trước khi /offattack...")
+                    stable_start = time.time()
+                    last_prog_log = stable_start
+                    recoveries = 0
+                    while time.time() - stable_start < settle_sec:
+                        if cancel_check and cancel_check():
+                            return False
+                        if not psutil.pid_exists(pid):
+                            return False
+                        remaining = settle_sec - (time.time() - stable_start)
+                        if on_offattack_countdown is not None:
+                            try:
+                                on_offattack_countdown(max(0, int(remaining)))
+                            except Exception:
+                                pass
+                        time.sleep(min(2.0, max(0.2, remaining)))
+                        info_s = eng.get_player_info()
+                        if info_s:
+                            s_map = info_s.get("mapId", -1)
+                            sx = info_s.get("x", 0)
+                            sy = info_s.get("y", 0)
+                            s_dist = ((sx - target_x) ** 2 + (sy - target_y) ** 2) ** 0.5
+                            wrong_map = (target_map_id is not None and s_map != target_map_id)
+                            off_spot = (s_dist > 8.0)
+                            is_dead = (info_s.get("hp", 1) == 0 and info_s.get("maxHp", 1) > 0)
+                            if wrong_map or off_spot or is_dead:
+                                if recoveries >= 5:
+                                    _log(f"⚠️ [PID {pid}] Đã thử quay lại bãi 5 lần nhưng vẫn lệch/PK, dừng chờ ổn định.")
+                                    break
+                                recoveries += 1
+                                _log(f"⚔️ [PID {pid}] Phát hiện bị PK hoặc lệch bãi (Map {s_map}, {sx},{sy})! Tự động quay lại bãi (lần {recoveries}/5)...")
+                                if is_dead:
+                                    time.sleep(1.5)
+                                if not _ensure_at_spot():
+                                    return False
+                                stable_start = time.time()
+                                last_prog_log = stable_start
+                                continue
+                        now_s = time.time()
+                        if now_s - last_prog_log >= 15.0:
+                            last_prog_log = now_s
+                            _log(f"⏳ [PID {pid}] Bãi ổn định ({int(now_s - stable_start)}s/{int(settle_sec)}s)...")
+
                 if cancel_check and cancel_check():
-                    eng.stop_auto_move()
                     return False
                 if not psutil.pid_exists(pid):
                     return False
-
-                info = eng.get_player_info()
-                if info:
-                    cx = info.get("x", 0)
-                    cy = info.get("y", 0)
-                    dist = ((cx - target_x) ** 2 + (cy - target_y) ** 2) ** 0.5
-                    if dist <= 3.0:
-                        arrived = True
-                        _log(f"🎯 [PID {pid}] ĐÃ ĐẾN BÃI TRAIN TỌA ĐỘ ({cx}, {cy}) (Khoảng cách {dist:.1f})!")
-                        break
-                    elif not info.get("isMoving") and dist <= 6.0 and (time.time() - start_move > 4.0):
-                        arrived = True
-                        _log(f"🎯 [PID {pid}] Đã dừng tại tọa độ bãi ({cx}, {cy})!")
-                        break
-                time.sleep(0.7)
-
-            if not arrived:
-                _log(f"⚠️ [PID {pid}] Đã hết thời gian di chuyển (40s). Kích hoạt trạng thái bãi tại vị trí hiện tại.")
-
-            # 4. Kích hoạt MuHelper nếu chưa bật
-            if enable_helper:
-                if not eng.is_helper_active():
-                    _log(f"🤖 [PID {pid}] Đang kích hoạt MuHelper...")
+                if enable_helper and not eng.is_helper_active():
                     eng.start_helper(target_x, target_y)
-                    time.sleep(0.6)
-                if eng.is_helper_active():
-                    _log(f"✅ [PID {pid}] MuHelper đang hoạt động đánh quái tự động!")
-                else:
-                    _log(f"⚠️ [PID {pid}] Thử bật lại MuHelper lần 2...")
-                    eng.start_helper(target_x, target_y)
+                    time.sleep(0.4)
+                eng.send_chat("/offattack")
+                _log(f"💤 [PID {pid}] Đã gửi lệnh /offattack tại bãi ({target_x}, {target_y})!")
 
-            # 5. Tối ưu hóa tài nguyên (Hạ FPS)
+            # 6. Tối ưu hóa tài nguyên (Hạ FPS)
             if throttle_fps:
                 eng.set_target_fps(target_fps)
                 _log(f"⚡ [PID {pid}] Đã hạ FPS xuống {target_fps} để tối ưu hóa CPU/GPU.")
 
-            _log(f"🎉 [PID {pid}] ĐÃ HOÀN TẤT RA BÃI & ĐANG TRAIN TỰ ĐỘNG THÀNH CÔNG!")
+            _log(f"🎉 [PID {pid}] ĐÃ HOÀN TẤT RA BÃI & {'OFFATTACK' if auto_offattack else 'ĐANG TRAIN TỰ ĐỘNG'} THÀNH CÔNG!")
             return True
         except Exception as e:
             _log(f"❌ [PID {pid}] Lỗi khi ra bãi: {e}")
@@ -848,6 +979,8 @@ class AccountManager:
         tx = int(acc.get("spot_x") if acc.get("spot_x") is not None else cfg.get("x", 125))
         ty = int(acc.get("spot_y") if acc.get("spot_y") is not None else cfg.get("y", 125))
         auto_h = bool(cfg.get("auto_helper", True))
+        auto_off = bool(cfg.get("auto_offattack", False))
+        off_delay = float(cfg.get("offattack_delay_sec", 60.0))
         throt = bool(cfg.get("throttle_fps", True))
         tfps = int(cfg.get("target_fps", 15))
 
@@ -857,6 +990,8 @@ class AccountManager:
             target_x=tx,
             target_y=ty,
             enable_helper=auto_h,
+            auto_offattack=auto_off,
+            offattack_delay_sec=off_delay,
             throttle_fps=throt,
             target_fps=tfps,
             on_log=on_log,

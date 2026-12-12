@@ -16,7 +16,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-APP_VERSION = "1.0"
+APP_VERSION = "1.7.2"
 PROJ_DIR = Path(__file__).resolve().parent
 BIN_DIR = PROJ_DIR / "bin"
 BUILD_WORK_DIR = PROJ_DIR / "build_pyi"
@@ -44,7 +44,9 @@ def find_gpp() -> str | None:
 
 
 def find_iscc() -> Path | None:
+    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
     for cand in (
+        local_app / "Programs" / "Inno Setup 6" / "ISCC.exe",
         Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
         Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
     ):
