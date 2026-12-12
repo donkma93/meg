@@ -740,6 +740,8 @@ class AccountManager:
         on_log: Optional[Callable[[str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
         on_offattack_countdown: Optional[Callable[[int], None]] = None,
+        auto_pk_report: bool = False,
+        pk_report_town: str = "auto",
     ) -> bool:
         """
         Tự động đưa nhân vật đã login ra bãi train:
@@ -843,11 +845,18 @@ class AccountManager:
                         _log(f"⚠️ [PID {pid}] Vẫn đang ở MapID {cur_map_id} (cần {target_map_id}), thử warp lại...")
                         time.sleep(1.0)
 
-                if dist0 <= 3.0 and not need_warp:
+                if dist0 <= 1.5 and not need_warp:
                     _log(f"🎯 [PID {pid}] Nhân vật đã đứng đúng bãi ({cx0}, {cy0}).")
                 else:
+                    if enable_helper:
+                        try:
+                            if eng.is_helper_active():
+                                eng.stop_helper()
+                                time.sleep(0.15)
+                        except Exception:
+                            pass
                     _log(f"🏃 [PID {pid}] Đang di chuyển NavMesh tới tọa độ bãi ({target_x}, {target_y})...")
-                    eng.start_auto_move(target_x, target_y, helper=enable_helper)
+                    eng.start_auto_move(target_x, target_y, helper=False)
 
                     start_move = time.time()
                     arrived = False
@@ -862,30 +871,47 @@ class AccountManager:
                         if info:
                             cx = info.get("x", 0)
                             cy = info.get("y", 0)
+                            is_moving = bool(info.get("isMoving"))
                             dist = ((cx - target_x) ** 2 + (cy - target_y) ** 2) ** 0.5
-                            if dist <= 3.0:
+                            if dist <= 1.2 or (dist <= 2.0 and not is_moving):
                                 arrived = True
                                 _log(f"🎯 [PID {pid}] ĐÃ ĐẾN BÃI TRAIN TỌA ĐỘ ({cx}, {cy}) (Khoảng cách {dist:.1f})!")
                                 break
-                            elif not info.get("isMoving") and dist <= 6.0 and (time.time() - start_move > 4.0):
+                            elif not is_moving and dist <= 3.5 and (time.time() - start_move > 5.0):
                                 arrived = True
                                 _log(f"🎯 [PID {pid}] Đã dừng tại tọa độ bãi ({cx}, {cy})!")
                                 break
-                        time.sleep(0.7)
+                        time.sleep(0.6)
+
+                    try:
+                        eng.stop_auto_move()
+                    except Exception:
+                        pass
+                    try:
+                        if hasattr(eng, "cancel_move"):
+                            eng.cancel_move()
+                    except Exception:
+                        pass
+                    time.sleep(0.35)
 
                     if not arrived:
                         _log(f"⚠️ [PID {pid}] Đã hết thời gian di chuyển (40s). Kích hoạt trạng thái bãi tại vị trí hiện tại.")
 
                 if enable_helper:
-                    if not eng.is_helper_active():
-                        _log(f"🤖 [PID {pid}] Đang kích hoạt MuHelper...")
+                    _log(f"🤖 [PID {pid}] Đang ghim MuHelper tại bãi ({target_x}, {target_y})...")
+                    try:
+                        eng.start_helper(target_x, target_y, force_restart=True)
+                    except TypeError:
                         eng.start_helper(target_x, target_y)
-                        time.sleep(0.6)
+                    time.sleep(0.6)
                     if eng.is_helper_active():
-                        _log(f"✅ [PID {pid}] MuHelper đang hoạt động đánh quái tự động!")
+                        _log(f"✅ [PID {pid}] MuHelper đang hoạt động đánh quái tự động tại bãi!")
                     else:
                         _log(f"⚠️ [PID {pid}] Thử bật lại MuHelper lần 2...")
-                        eng.start_helper(target_x, target_y)
+                        try:
+                            eng.start_helper(target_x, target_y, force_restart=True)
+                        except TypeError:
+                            eng.start_helper(target_x, target_y)
                 return True
 
             if not _ensure_at_spot():
@@ -918,7 +944,7 @@ class AccountManager:
                             sy = info_s.get("y", 0)
                             s_dist = ((sx - target_x) ** 2 + (sy - target_y) ** 2) ** 0.5
                             wrong_map = (target_map_id is not None and s_map != target_map_id)
-                            off_spot = (s_dist > 8.0)
+                            off_spot = (s_dist > 5.0)
                             is_dead = (info_s.get("hp", 1) == 0 and info_s.get("maxHp", 1) > 0)
                             if wrong_map or off_spot or is_dead:
                                 if recoveries >= 5:
@@ -928,11 +954,36 @@ class AccountManager:
                                 _log(f"⚔️ [PID {pid}] Phát hiện bị PK hoặc lệch bãi (Map {s_map}, {sx},{sy})! Tự động quay lại bãi (lần {recoveries}/5)...")
                                 if is_dead:
                                     time.sleep(1.5)
+                                if auto_pk_report and hasattr(eng, "get_pk_report_status"):
+                                    try:
+                                        pk_st = eng.get_pk_report_status() or {}
+                                        killer = str(pk_st.get("killerName", "") or "").strip()
+                                        if killer:
+                                            _log(f"🚨 [PID {pid}] Phát hiện bị '{killer}' PK — chạy Auto Report trước khi quay lại bãi...")
+                                            from meg_pk_reporter import execute_pk_report
+                                            execute_pk_report(
+                                                eng,
+                                                cfg={
+                                                    "enabled": True,
+                                                    "town": pk_report_town or "auto",
+                                                    "only_when_killer_known": True,
+                                                    "fallback_towns": True,
+                                                },
+                                                killer_name=killer,
+                                                log_cb=lambda m, _lv="INFO": _log(f"🚨 [PID {pid}] {m}"),
+                                            )
+                                    except Exception as exc_pk:
+                                        _log(f"⚠️ [PID {pid}] Lỗi Auto Report PK: {exc_pk}")
                                 if not _ensure_at_spot():
                                     return False
                                 stable_start = time.time()
                                 last_prog_log = stable_start
                                 continue
+                            if enable_helper and not eng.is_helper_active():
+                                try:
+                                    eng.start_helper(target_x, target_y, force_restart=False)
+                                except TypeError:
+                                    eng.start_helper(target_x, target_y)
                         now_s = time.time()
                         if now_s - last_prog_log >= 15.0:
                             last_prog_log = now_s

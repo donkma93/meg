@@ -16,7 +16,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-APP_VERSION = "1.7.2"
+APP_VERSION = "1.7.3"
 PROJ_DIR = Path(__file__).resolve().parent
 BIN_DIR = PROJ_DIR / "bin"
 BUILD_WORK_DIR = PROJ_DIR / "build_pyi"

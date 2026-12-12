@@ -40,6 +40,7 @@ a = Analysis(
         "meg_account_manager",
         "meg_direct_engine",
         "meg_auto_worker",
+        "meg_pk_reporter",
         "updater",
         "ui_qt",
         "ui_qt.dialogs",

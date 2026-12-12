@@ -573,8 +573,23 @@ class TestHwidLauncherQt6(unittest.TestCase):
                         (6102, "kanturu3", 88, 144, True, True, True, 12),
                     ],
                 )
-                self.assertEqual(win._rows["Slot_01"]["it_status"].text(), "💤 OffAttack")
-                self.assertEqual(win._rows["Slot_02"]["it_status"].text(), "💤 OffAttack")
+                self.assertEqual(win._rows["Slot_01"]["it_status"].text(), "💤 OffAttack (Đã đóng)")
+                self.assertEqual(win._rows["Slot_02"]["it_status"].text(), "💤 OffAttack (Đã đóng)")
+                self.assertEqual(win._rows["Slot_01"]["it_pid"].text(), "-")
+                self.assertEqual(win._rows["Slot_02"]["it_pid"].text(), "-")
+
+                reopened = []
+                with patch.object(
+                    win,
+                    "_launch_slots",
+                    side_effect=lambda slots, force_autologin=False, force_autospot=False: reopened.append(
+                        (list(slots), force_autologin, force_autospot)
+                    ),
+                ):
+                    win._slot_next_cycle_at["Slot_01"] = time.time() - 1.0
+                    win._slot_next_cycle_at["Slot_02"] = time.time() - 1.0
+                    win._on_spot_cycle_tick()
+                self.assertEqual(reopened, [(["Slot_01", "Slot_02"], True, True)])
 
                 import meg_direct_engine as mde
                 import meg_auto_worker as maw
@@ -585,7 +600,10 @@ class TestHwidLauncherQt6(unittest.TestCase):
                     def get_scene_state(self): return {"type": 4, "worldReady": True}
                     def get_player_info(self, allow_blocking=True): return {"mapId": 0, "x": 77, "y": 190, "isMoving": False, "name": "Char1"}
                     def start_auto_move(self, x, y, helper=True): return True
+                    def stop_auto_move(self): return True
                     def is_helper_active(self): return True
+                    def stop_helper(self): return True
+                    def start_helper(self, x=None, y=None, force_restart=False): return True
                     def send_chat(self, cmd): sent_chats.append(cmd); return True
                     def set_target_fps(self, fps): return True
 
@@ -631,7 +649,10 @@ class TestHwidLauncherQt6(unittest.TestCase):
                         # Step 7+: back on Arena at spot (77,190)
                         return {"mapId": 6, "x": 77, "y": 190, "hp": 1000, "maxHp": 1000, "isMoving": False, "name": "Char1"}
                     def start_auto_move(self, x, y, helper=True): pk_moves.append((x, y)); return True
+                    def stop_auto_move(self): return True
                     def is_helper_active(self): return True
+                    def stop_helper(self): return True
+                    def start_helper(self, x=None, y=None, force_restart=False): return True
                     def send_chat(self, cmd): pk_chats.append(cmd); return True
                     def set_target_fps(self, fps): return True
 
@@ -787,6 +808,21 @@ class TestHwidLauncherQt6(unittest.TestCase):
                 self.assertEqual(len(dispatch_calls), 4)
                 self.assertEqual(dispatch_calls[-1], (7002, "kanturu3", 99, 111, False, True))
 
+                # When killerName is detected on PK, execute_pk_report runs before returning to spot
+                import meg_pk_reporter as mpr
+                report_calls = []
+
+                class _FakePkKilledEng(_FakeWrongMapEng):
+                    def get_pk_report_status(self):
+                        return {"ok": True, "killerName": "BadPKer", "isDead": False}
+
+                with patch.object(hl, "is_pid_alive", return_value=True), \
+                     patch.object(mde.MegDirectEngine, "get_engine", return_value=_FakePkKilledEng()), \
+                     patch.object(mpr, "execute_pk_report", side_effect=lambda eng, **kw: report_calls.append(kw.get("killer_name")) or {"ok": True}):
+                    win._check_slot_pk_or_wrong_map("Slot_02", 7002, accounts[1], win.current_cfg())
+                self.assertEqual(report_calls, ["BadPKer"])
+                self.assertEqual(len(dispatch_calls), 5)
+
                 # Unchecking chk_auto_spot skips spot/offattack config even with cycle_minutes set
                 win.chk_auto_spot.setChecked(False)
                 app.processEvents()
@@ -826,6 +862,29 @@ class TestHwidLauncherQt6(unittest.TestCase):
                 with patch.object(hl, "is_pid_alive", return_value=True):
                     win._run_spot_dispatch_for_pid("Slot_03", 7003, acc=None, cfg=win.current_cfg())
                 self.assertEqual(dispatch_calls[-1], (7003, "Aida 1", 55, 77, False, True))
+
+                # force_autospot must NOT override spot_mode="none"
+                cnt_before_none = len(dispatch_calls)
+                with patch.object(hl, "is_pid_alive", return_value=True):
+                    win._run_autologin_for_pid("Slot_01", 7001, accounts[0], force_autospot=True, cfg=win.current_cfg())
+                self.assertEqual(len(dispatch_calls), cnt_before_none)
+
+                # Per-row btn_pause pauses only that slot without affecting other slots
+                row_pause_btn = win._rows["Slot_02"]["btn_pause"]
+                row_pause_btn.setChecked(True)
+                app.processEvents()
+                self.assertTrue(win._is_slot_paused("Slot_02"))
+                self.assertFalse(win._is_slot_paused("Slot_03"))
+                self.assertEqual(row_pause_btn.text(), "▶")
+                self.assertIn("Tạm dừng", win._rows["Slot_02"]["lbl_spot"].text())
+                with patch.object(hl, "is_pid_alive", return_value=True):
+                    win._run_autologin_for_pid("Slot_02", 7002, accounts[1], force_autospot=True)
+                    win._run_spot_dispatch_for_pid("Slot_02", 7002, acc=accounts[1])
+                self.assertEqual(len(dispatch_calls), cnt_before_none)
+                row_pause_btn.setChecked(False)
+                app.processEvents()
+                self.assertFalse(win._is_slot_paused("Slot_02"))
+                self.assertEqual(row_pause_btn.text(), "⏸")
 
             win.close()
             app.processEvents()

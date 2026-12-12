@@ -157,11 +157,14 @@ DEFAULT_CONFIG = {
     "spot_y": 125,
     "spot_auto_helper": True,
     "spot_auto_offattack": True,
+    "spot_close_on_offattack": True,
     "spot_offattack_delay_sec": 60,
     "spot_throttle_fps": True,
     "spot_target_fps": 15,
     "spot_cycle_enabled": False,
     "spot_cycle_minutes": 30,
+    "spot_auto_pk_report": True,
+    "spot_pk_report_town": "auto",
     "spot_profiles": {
         "Arena Mặc định": {
             "map": "arena",
@@ -815,7 +818,7 @@ def save_config(cfg: dict) -> None:
     _CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-HWID_APP_VERSION = "1.7.2"
+HWID_APP_VERSION = "1.7.3"
 
 HWID_DARK_QSS = """
 QMainWindow, QDialog {
@@ -1736,6 +1739,7 @@ def _build_hwid_window_and_app(
             self._slot_cycle_busy: set[str] = set()
             self._slot_pk_guard_busy: set[str] = set()
             self._last_pk_guard_ts: float = 0.0
+            self._slot_paused: set[str] = set()
             self._slot_ops_locks: dict[str, threading.Lock] = {}
             self._slot_ops_guard = threading.Lock()
             self._signals = _UiSignals(self)
@@ -2050,7 +2054,7 @@ def _build_hwid_window_and_app(
             self.table.setColumnWidth(self.COL_PID, 68)
             self.table.setColumnWidth(self.COL_MUTEX, 56)
             self.table.setColumnWidth(self.COL_SPOT, 205)
-            self.table.setColumnWidth(self.COL_ACTIONS, 198)
+            self.table.setColumnWidth(self.COL_ACTIONS, 230)
             tpl.addWidget(self.table, 1)
 
             # 3C. Screen & Window Manager Card
@@ -2549,6 +2553,40 @@ def _build_hwid_window_and_app(
             cyc_lay.addStretch(1)
             sp_grid.addWidget(cyc_wrap, 3, 0, 1, 4)
 
+            self.chk_spot_close_offattack = QCheckBox(
+                "💤 Đóng cửa sổ game sau khi /offattack (chờ đến chu kỳ Relog mới tự mở lại)"
+            )
+            self.chk_spot_close_offattack.setChecked(bool(self._cfg.get("spot_close_on_offattack", True)))
+            self.chk_spot_close_offattack.toggled.connect(lambda _on=False: save_config(self.current_cfg()))
+            sp_grid.addWidget(self.chk_spot_close_offattack, 4, 0, 1, 4)
+
+            self.chk_spot_pk_report = QCheckBox("🚨 Tự động về thành Report khi bị PK (sau đó quay lại bãi):")
+            self.chk_spot_pk_report.setChecked(bool(self._cfg.get("spot_auto_pk_report", True)))
+            self.chk_spot_pk_report.toggled.connect(lambda _on=False: save_config(self.current_cfg()))
+
+            self.cb_spot_pk_town = _ChevronComboBox()
+            self.cb_spot_pk_town.setFixedSize(210, 30)
+            for lbl_t, val_t in (
+                ("Tự động (Lorencia/Noria/Devias)", "auto"),
+                ("Lorencia", "lorencia"),
+                ("Noria", "noria"),
+                ("Devias", "devias"),
+            ):
+                self.cb_spot_pk_town.addItem(lbl_t, val_t)
+            pk_t_idx = self.cb_spot_pk_town.findData(str(self._cfg.get("spot_pk_report_town", "auto") or "auto").strip())
+            if pk_t_idx >= 0:
+                self.cb_spot_pk_town.setCurrentIndex(pk_t_idx)
+            self.cb_spot_pk_town.currentIndexChanged.connect(lambda _i=0: save_config(self.current_cfg()))
+
+            pk_wrap = QWidget()
+            pk_lay = QHBoxLayout(pk_wrap)
+            pk_lay.setContentsMargins(0, 0, 0, 0)
+            pk_lay.setSpacing(8)
+            pk_lay.addWidget(self.chk_spot_pk_report)
+            pk_lay.addWidget(self.cb_spot_pk_town)
+            pk_lay.addStretch(1)
+            sp_grid.addWidget(pk_wrap, 5, 0, 1, 4)
+
             spcl.addLayout(sp_grid)
             sl_page.addWidget(spot_card)
 
@@ -2723,6 +2761,8 @@ def _build_hwid_window_and_app(
                 "cycle_minutes": acc_cyc if acc_cyc > 0 else global_cyc,
                 "has_custom_cycle": acc_cyc > 0,
                 "cycle_enabled": bool(c.get("spot_cycle_enabled", False) or acc_cyc > 0),
+                "auto_pk_report": bool(c.get("spot_auto_pk_report", True)),
+                "pk_report_town": str(c.get("spot_pk_report_town", "auto") or "auto").strip(),
             }
             prof_name = str(acc_d.get("spot_profile", "") or "").strip()
             profiles = c.get("spot_profiles") if isinstance(c.get("spot_profiles"), dict) else self._spot_profiles
@@ -2758,6 +2798,10 @@ def _build_hwid_window_and_app(
                 res["spot_enabled"] = global_spot_on
             if not global_spot_on:
                 res["cycle_enabled"] = False
+            close_on_off = bool(c.get("spot_close_on_offattack", True))
+            res["close_on_offattack"] = bool(close_on_off and res["auto_offattack"] and res["spot_enabled"])
+            if res["close_on_offattack"]:
+                res["cycle_enabled"] = True
             res["spot_mode"] = spot_mode
             return res
 
@@ -2780,6 +2824,8 @@ def _build_hwid_window_and_app(
                 f"Chu kỳ Relog: {cyc_min} phút ({'Bật' if sp['cycle_enabled'] else 'Tắt'})"
             )
             off_rem = self._slot_offattack_rem.get(slot_name)
+            if self._is_slot_paused(slot_name) and sp["spot_enabled"]:
+                return f"⏸ Tạm dừng · {coord_txt}", "#fbbf24", tip
             if not sp["spot_enabled"]:
                 reason = "Tắt riêng" if sp.get("spot_mode") == "none" else "Chưa bật Ra bãi"
                 return f"○ {reason} ({coord_txt})", "#64748b", tip
@@ -3016,6 +3062,11 @@ def _build_hwid_window_and_app(
             self.sp_spot_y.setValue(int(DEFAULT_CONFIG["spot_y"]))
             self.chk_spot_helper.setChecked(bool(DEFAULT_CONFIG["spot_auto_helper"]))
             self.chk_spot_offattack.setChecked(bool(DEFAULT_CONFIG["spot_auto_offattack"]))
+            self.chk_spot_close_offattack.setChecked(bool(DEFAULT_CONFIG["spot_close_on_offattack"]))
+            self.chk_spot_pk_report.setChecked(bool(DEFAULT_CONFIG["spot_auto_pk_report"]))
+            pk_t_idx = self.cb_spot_pk_town.findData(str(DEFAULT_CONFIG["spot_pk_report_town"]))
+            if pk_t_idx >= 0:
+                self.cb_spot_pk_town.setCurrentIndex(pk_t_idx)
             self.chk_spot_fps.setChecked(bool(DEFAULT_CONFIG["spot_throttle_fps"]))
             self.sp_spot_fps.setValue(int(DEFAULT_CONFIG["spot_target_fps"]))
             self._refresh_status_chips()
@@ -3196,6 +3247,8 @@ def _build_hwid_window_and_app(
             if not bound_u:
                 return False
             st_low = meta["it_status"].text().lower()
+            if "đã đóng" in st_low or "đã thoát" in st_low:
+                return False
             return any(k in st_low for k in ("mở", "login", "trong game", "ra ", "offattack", "train"))
 
         def _sync_slot_combo_lock(self, slot_name: str) -> None:
@@ -3782,11 +3835,14 @@ def _build_hwid_window_and_app(
                 "spot_y": max(0, min(255, int(self.sp_spot_y.value()))),
                 "spot_auto_helper": bool(self.chk_spot_helper.isChecked()),
                 "spot_auto_offattack": bool(self.chk_spot_offattack.isChecked()),
+                "spot_close_on_offattack": bool(self.chk_spot_close_offattack.isChecked()),
                 "spot_offattack_delay_sec": max(0, min(3600, int(self.sp_spot_offattack_delay.value()))),
                 "spot_throttle_fps": bool(self.chk_spot_fps.isChecked()),
                 "spot_target_fps": max(5, min(60, int(self.sp_spot_fps.value()))),
                 "spot_cycle_enabled": bool(self.chk_spot_cycle.isChecked()),
                 "spot_cycle_minutes": max(1, min(1440, int(self.sp_spot_cycle_min.value()))),
+                "spot_auto_pk_report": bool(self.chk_spot_pk_report.isChecked()),
+                "spot_pk_report_town": str(self.cb_spot_pk_town.currentData() or "auto"),
                 "spot_profiles": {k: dict(v) for k, v in self._spot_profiles.items()},
                 "slot_spots": {k: dict(v) for k, v in self._slot_spots.items()},
                 "slot_accounts": slot_accounts,
@@ -3915,7 +3971,16 @@ def _build_hwid_window_and_app(
             btn_hwid.setToolTip("Kiểm tra HWID cho riêng Slot này")
             btn_hwid.clicked.connect(lambda _=False, s=slot_name: self._check_hwid_for_slots([s]))
 
+            btn_pause = QPushButton("⏸")
+            btn_pause.setCheckable(True)
+            btn_pause.setProperty("rowBtn", True)
+            btn_pause.setProperty("tone", "warn")
+            btn_pause.setFixedWidth(28)
+            btn_pause.setToolTip("Tạm dừng / Tiếp tục Auto (Ra bãi, OffAttack, Giữ bãi) cho riêng Slot này")
+            btn_pause.toggled.connect(lambda chk=False, s=slot_name: self._on_slot_pause_toggled(s, bool(chk)))
+
             al.addWidget(btn_toggle, 1)
+            al.addWidget(btn_pause)
             al.addWidget(btn_login)
             al.addWidget(btn_focus)
             al.addWidget(btn_hwid)
@@ -3934,6 +3999,7 @@ def _build_hwid_window_and_app(
                 "btn_spot_cfg": btn_spot_cfg,
                 "it_hwid": it_hwid,
                 "btn_toggle": btn_toggle,
+                "btn_pause": btn_pause,
                 "btn_login": btn_login,
                 "btn_focus": btn_focus,
                 "btn_hwid": btn_hwid,
@@ -4327,9 +4393,9 @@ def _build_hwid_window_and_app(
                 if ch_now:
                     patch["hwid"] = f"OK | {uname} → {ch_now}"
                 self._signals.row_update.emit(slot_name, patch)
-                cfg_now = cfg if cfg is not None else dict(self._cfg)
-                sp_cfg = self._resolve_spot_cfg_for_account(acc, cfg_now)
-                if force_autospot or sp_cfg["spot_enabled"]:
+                cfg_now = dict(self._cfg)
+                sp_cfg = self._resolve_spot_cfg_for_account(acc, cfg_now, slot_name=slot_name)
+                if (not self._is_slot_paused(slot_name)) and sp_cfg["spot_enabled"]:
                     if sp_cfg["cycle_enabled"]:
                         self._slot_next_cycle_at[slot_name] = time.time() + sp_cfg["cycle_minutes"] * 60.0
                     self._signals.row_update.emit(slot_name, {"spot_refresh": True})
@@ -4337,6 +4403,11 @@ def _build_hwid_window_and_app(
                 else:
                     self._slot_next_cycle_at.pop(slot_name, None)
                     self._signals.row_update.emit(slot_name, {"spot_refresh": True})
+                    if self._is_slot_paused(slot_name):
+                        self._signals.log_msg.emit(
+                            f"[{slot_name}] ⏸ Đang tạm dừng Auto — giữ nguyên nhân vật trong game để thao tác tay.",
+                            "INFO",
+                        )
             else:
                 has_auth = bool(acc.get("password") or acc.get("token"))
                 st_fail = "⚠ Cần MK/Token" if not has_auth else "● Đang chạy"
@@ -4344,11 +4415,67 @@ def _build_hwid_window_and_app(
 
         def _on_auto_spot_toggled(self, checked: bool) -> None:
             save_config(self.current_cfg())
+            if not checked:
+                self._slot_next_cycle_at.clear()
+                self._slot_offattack_rem.clear()
             self._refresh_all_spot_cells()
             self._append_log(
                 f"Đã {'BẬT' if checked else 'TẮT'} tự động ra bãi chỉ định & OffAttack sau Auto Login.",
                 "INFO",
             )
+
+        def _is_slot_paused(self, slot_name: str) -> bool:
+            return slot_name in self._slot_paused
+
+        def _on_slot_pause_toggled(self, slot_name: str, checked: bool) -> None:
+            if checked:
+                self._slot_paused.add(slot_name)
+                self._slot_offattack_rem.pop(slot_name, None)
+            else:
+                self._slot_paused.discard(slot_name)
+            meta = self._rows.get(slot_name)
+            if meta and meta.get("btn_pause") is not None:
+                bp = meta["btn_pause"]
+                bp.setText("▶" if checked else "⏸")
+                bp.setToolTip(
+                    "Tiếp tục Auto cho riêng Slot này"
+                    if checked
+                    else "Tạm dừng / Tiếp tục Auto (Ra bãi, OffAttack, Giữ bãi) cho riêng Slot này"
+                )
+            if checked:
+                self._append_log(
+                    f"[{slot_name}] ⏸ ĐÃ TẠM DỪNG Auto riêng cho Slot này — bạn có thể giao dịch hoặc thao tác tay.",
+                    "WARN",
+                )
+                if meta and meta["it_pid"].text().isdigit():
+                    pid = int(meta["it_pid"].text())
+                    def _stop_one() -> None:
+                        try:
+                            import meg_direct_engine as mde
+                            eng = mde.MegDirectEngine.get_engine(pid)
+                            if eng.is_ready:
+                                eng.stop_auto_move()
+                        except Exception:
+                            pass
+                    threading.Thread(target=_stop_one, daemon=True).start()
+            else:
+                self._append_log(f"[{slot_name}] ▶ ĐÃ TIẾP TỤC Auto cho Slot này.", "INFO")
+            self._refresh_slot_spot_cell(slot_name)
+
+        def _should_cancel_spot_dispatch(
+            self,
+            slot_name: str,
+            acc: dict | None,
+            manual_override: bool = False,
+        ) -> bool:
+            if self._closing:
+                return True
+            if manual_override:
+                return False
+            if self._is_slot_paused(slot_name):
+                return True
+            sp_live = self._resolve_spot_cfg_for_account(acc, dict(self._cfg), slot_name=slot_name)
+            return not bool(sp_live.get("spot_enabled", False))
 
         def _run_spot_dispatch_for_pid(
             self,
@@ -4356,17 +4483,27 @@ def _build_hwid_window_and_app(
             pid: int,
             acc: dict | None = None,
             cfg: dict | None = None,
+            manual_override: bool = False,
         ) -> bool:
             mgr = self._account_mgr
             if mgr is None:
                 self._signals.log_msg.emit(f"[{slot_name}] Chưa có AccountManager để ra bãi PID={pid}.", "WARN")
                 return False
+            c = (cfg if (manual_override and cfg is not None) else dict(self._cfg))
+            sp_cfg = self._resolve_spot_cfg_for_account(acc, c, slot_name=slot_name)
+            if not manual_override:
+                if self._is_slot_paused(slot_name):
+                    self._signals.log_msg.emit(f"[{slot_name}] ⏸ Auto đang tạm dừng — bỏ qua tự động ra bãi PID={pid}.", "INFO")
+                    return False
+                if not sp_cfg.get("spot_enabled"):
+                    self._signals.log_msg.emit(f"[{slot_name}] ⏭ Chế độ ra bãi đang tắt — giữ nguyên nhân vật trong game (PID={pid}).", "INFO")
+                    return False
             slot_lk = self._get_slot_lock(slot_name)
             if not slot_lk.acquire(blocking=False):
                 self._signals.log_msg.emit(f"[{slot_name}] Đang có luồng ra bãi khác chạy cho PID={pid}, bỏ qua trùng lặp.", "INFO")
                 return False
             try:
-                c = cfg if cfg is not None else dict(self._cfg)
+                c = (cfg if (manual_override and cfg is not None) else dict(self._cfg))
                 sp_cfg = self._resolve_spot_cfg_for_account(acc, c, slot_name=slot_name)
                 m_name = sp_cfg["map"]
                 tx = sp_cfg["x"]
@@ -4390,21 +4527,32 @@ def _build_hwid_window_and_app(
                     self._slot_offattack_rem[s] = int(rem_s)
 
                 try:
-                    ok = bool(
-                        mgr.dispatch_account_to_spot(
-                            pid=int(pid),
-                            map_name=m_name,
-                            target_x=tx,
-                            target_y=ty,
-                            enable_helper=enable_helper,
-                            auto_offattack=auto_off,
-                            offattack_delay_sec=off_delay,
-                            throttle_fps=throt,
-                            target_fps=tfps,
-                            on_log=lambda m, s=slot_name: self._log_autologin_line(s, m),
-                            on_offattack_countdown=_on_off_cd,
-                        )
+                    dp_kwargs = dict(
+                        pid=int(pid),
+                        map_name=m_name,
+                        target_x=tx,
+                        target_y=ty,
+                        enable_helper=enable_helper,
+                        auto_offattack=auto_off,
+                        offattack_delay_sec=off_delay,
+                        throttle_fps=throt,
+                        target_fps=tfps,
+                        on_log=lambda m, s=slot_name: self._log_autologin_line(s, m),
+                        on_offattack_countdown=_on_off_cd,
+                        cancel_check=lambda s=slot_name, a=acc, m=manual_override: self._should_cancel_spot_dispatch(
+                            s, a, manual_override=m
+                        ),
                     )
+                    try:
+                        ok = bool(
+                            mgr.dispatch_account_to_spot(
+                                **dp_kwargs,
+                                auto_pk_report=bool(sp_cfg.get("auto_pk_report", True)),
+                                pk_report_town=str(sp_cfg.get("pk_report_town", "auto") or "auto"),
+                            )
+                        )
+                    except TypeError:
+                        ok = bool(mgr.dispatch_account_to_spot(**dp_kwargs))
                 except Exception as exc:
                     self._signals.log_msg.emit(f"[{slot_name}] Lỗi ra bãi PID={pid}: {exc}", "ERROR")
                     ok = False
@@ -4414,13 +4562,49 @@ def _build_hwid_window_and_app(
                 if not is_pid_alive(int(pid)):
                     self._signals.row_update.emit(slot_name, {"status": "● Đã thoát", "pid": "-"})
                     return False
+                if not ok and self._should_cancel_spot_dispatch(slot_name, acc, manual_override=manual_override):
+                    self._slot_next_cycle_at.pop(slot_name, None)
+                    st_cancel = "⏸ Tạm dừng Auto" if self._is_slot_paused(slot_name) else "🎉 Trong game"
+                    self._signals.row_update.emit(slot_name, {"status": st_cancel, "spot_refresh": True})
+                    return False
+                cyc_min = sp_cfg["cycle_minutes"]
+                self._slot_next_cycle_at[slot_name] = time.time() + cyc_min * 60.0
+                if ok and auto_off and sp_cfg.get("close_on_offattack"):
+                    if acc is not None:
+                        self._signals.log_msg.emit(
+                            f"[{slot_name}] 💤 Đã /offattack — chờ 1.5s rồi đóng cửa sổ game (PID={pid}), hẹn mở lại sau {cyc_min} phút.",
+                            "INFO",
+                        )
+                        time.sleep(1.5)
+                        try:
+                            import meg_direct_engine as mde
+                            eng = mde.MegDirectEngine.get_engine(int(pid))
+                            if eng is not None:
+                                eng.detach()
+                        except Exception:
+                            pass
+                        close_pid(int(pid), wait_graceful_sec=1.5)
+                        self._signals.row_update.emit(
+                            slot_name,
+                            {
+                                "status": "💤 OffAttack (Đã đóng)",
+                                "pid": "-",
+                                "hwid": "-",
+                                "hwid_tooltip": "",
+                                "spot_refresh": True,
+                            },
+                        )
+                        return True
+                    else:
+                        self._signals.log_msg.emit(
+                            f"[{slot_name}] 💤 Đã /offattack (slot đăng nhập ngoài chưa gán tài khoản Auto Login nên giữ nguyên cửa sổ game).",
+                            "INFO",
+                        )
                 if ok:
                     st_done = "💤 OffAttack" if auto_off else "⚔ Đang Train"
                     self._signals.row_update.emit(slot_name, {"status": st_done})
                 else:
                     self._signals.row_update.emit(slot_name, {"status": "⚠ Lỗi ra bãi"})
-                cyc_min = sp_cfg["cycle_minutes"]
-                self._slot_next_cycle_at[slot_name] = time.time() + cyc_min * 60.0
                 self._signals.row_update.emit(slot_name, {"spot_refresh": True})
                 return ok
             finally:
@@ -4436,8 +4620,9 @@ def _build_hwid_window_and_app(
             cfg_now = self.current_cfg()
             if not cfg_now.get("auto_spot_enabled"):
                 return
+            due_reopen_slots: list[str] = []
             for slot_name, next_at in list(self._slot_next_cycle_at.items()):
-                if now < next_at or slot_name in self._slot_cycle_busy:
+                if now < next_at or slot_name in self._slot_cycle_busy or self._is_slot_paused(slot_name):
                     continue
                 if slot_name not in self._rows:
                     self._slot_next_cycle_at.pop(slot_name, None)
@@ -4458,7 +4643,7 @@ def _build_hwid_window_and_app(
                         f"[{slot_name}] ⏰ Đến chu kỳ {cyc_min} phút (game đã thoát) — tự mở lại → Login → Ra bãi → OffAttack.",
                         "INFO",
                     )
-                    self._launch_slots([slot_name], force_autologin=True, force_autospot=True)
+                    due_reopen_slots.append(slot_name)
                     continue
                 pid = int(p_txt)
                 self._slot_cycle_busy.add(slot_name)
@@ -4467,12 +4652,14 @@ def _build_hwid_window_and_app(
                     args=(slot_name, pid, acc, cfg_now),
                     daemon=True,
                 ).start()
+            if due_reopen_slots:
+                self._launch_slots(due_reopen_slots, force_autologin=True, force_autospot=True)
 
             # Continuous 5s PK / Wrong-Map Watchdog for live in-game slots
             if cfg_now.get("auto_spot_enabled") and (now - self._last_pk_guard_ts >= 5.0):
                 self._last_pk_guard_ts = now
                 for slot_name, meta in list(self._rows.items()):
-                    if slot_name in self._slot_cycle_busy or slot_name in self._slot_pk_guard_busy:
+                    if slot_name in self._slot_cycle_busy or slot_name in self._slot_pk_guard_busy or self._is_slot_paused(slot_name):
                         continue
                     if self._get_slot_lock(slot_name).locked():
                         continue
@@ -4519,12 +4706,44 @@ def _build_hwid_window_and_app(
                 wrong_map = (target_map_id is not None and cur_map >= 0 and cur_map != target_map_id)
                 is_dead = (hp == 0 and max_hp > 0)
                 dist = ((cx - tx) ** 2 + (cy - ty) ** 2) ** 0.5
-                if wrong_map or is_dead or dist > 12.0:
-                    self._signals.log_msg.emit(
-                        f"[{slot_name}] ⚔️ Phát hiện bị kill hoặc chuyển map khác (Map {cur_map}, {cx},{cy}) — tự động quay về '{m_name}' ({tx},{ty})!",
-                        "WARN",
-                    )
+                if wrong_map or is_dead or dist > 6.0:
+                    if sp_cfg.get("auto_pk_report") and hasattr(eng, "get_pk_report_status"):
+                        try:
+                            pk_st = eng.get_pk_report_status() or {}
+                            killer = str(pk_st.get("killerName", "") or "").strip()
+                            if killer:
+                                self._signals.row_update.emit(slot_name, {"status": "🚨 Report PK..."})
+                                self._signals.log_msg.emit(
+                                    f"[{slot_name}] 🚨 Phát hiện bị '{killer}' PK — chạy Auto Report trước khi quay lại '{m_name}' ({tx},{ty})!",
+                                    "WARN",
+                                )
+                                from meg_pk_reporter import execute_pk_report
+                                execute_pk_report(
+                                    eng,
+                                    cfg={
+                                        "enabled": True,
+                                        "town": str(sp_cfg.get("pk_report_town", "auto") or "auto"),
+                                        "only_when_killer_known": True,
+                                        "fallback_towns": True,
+                                    },
+                                    killer_name=killer,
+                                    log_cb=lambda m, lv="INFO", s=slot_name: self._signals.log_msg.emit(
+                                        f"[{s}] 🚨 {m}", lv if lv in ("INFO", "WARN", "ERROR", "OK") else "INFO"
+                                    ),
+                                )
+                        except Exception as exc_pk:
+                            self._signals.log_msg.emit(f"[{slot_name}] Lỗi Auto Report PK: {exc_pk}", "WARN")
+                    else:
+                        self._signals.log_msg.emit(
+                            f"[{slot_name}] ⚔️ Phát hiện bị kill hoặc lệch khỏi bãi (Map {cur_map}, {cx},{cy}) — tự động quay về '{m_name}' ({tx},{ty})!",
+                            "WARN",
+                        )
                     self._run_spot_dispatch_for_pid(slot_name, int(pid), acc=acc, cfg=cfg)
+                elif sp_cfg["auto_helper"] and not eng.is_helper_active():
+                    try:
+                        eng.start_helper(tx, ty, force_restart=False)
+                    except TypeError:
+                        eng.start_helper(tx, ty)
             except Exception:
                 pass
             finally:
@@ -4585,7 +4804,7 @@ def _build_hwid_window_and_app(
 
             def _worker() -> None:
                 for slot_name, pid, acc in running:
-                    self._run_spot_dispatch_for_pid(slot_name, pid, acc=acc, cfg=cfg_now)
+                    self._run_spot_dispatch_for_pid(slot_name, pid, acc=acc, cfg=cfg_now, manual_override=True)
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -4797,7 +5016,15 @@ def _build_hwid_window_and_app(
                         pass
                     time.sleep(1.5)
                 if entered and is_pid_alive(int(pid)):
-                    self._run_spot_dispatch_for_pid(slot_name, int(pid), acc=None, cfg=cfg)
+                    live_cfg = dict(self._cfg)
+                    sp_live = self._resolve_spot_cfg_for_account(None, live_cfg, slot_name=slot_name)
+                    if (not self._is_slot_paused(slot_name)) and sp_live["spot_enabled"]:
+                        self._run_spot_dispatch_for_pid(slot_name, int(pid), acc=None, cfg=live_cfg)
+                    else:
+                        self._signals.log_msg.emit(
+                            f"[{slot_name}] Đã vào game (PID={pid}); giữ nguyên không ra bãi do Auto đang tắt hoặc tạm dừng.",
+                            "INFO",
+                        )
             except Exception:
                 pass
 
